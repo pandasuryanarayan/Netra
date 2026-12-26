@@ -140,6 +140,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         initialValue = emptyList()
     )
 
+    val customAdRules: StateFlow<List<String>> = repository.customAdRulesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = AdBlocker.getCustomRules()
+    )
+
+    private val consoleLogsByTab = mutableMapOf<String, List<DevToolsConsoleEntry>>()
+    private val networkEntriesByTab = mutableMapOf<String, List<DevToolsNetworkEntry>>()
+
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents = _toastEvents.asSharedFlow()
 
@@ -240,14 +249,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         },
         onDevToolsConsoleLogJson = { tabId, jsonStr ->
-            if (tabId == _uiState.value.activeTabId) {
-                handleConsoleLogFromJs(jsonStr)
-            }
+            handleConsoleLogFromJs(tabId, jsonStr)
         },
         onDevToolsNetworkEntryJson = { tabId, jsonStr ->
-            if (tabId == _uiState.value.activeTabId) {
-                handleNetworkEntryFromJs(jsonStr)
-            }
+            handleNetworkEntryFromJs(tabId, jsonStr)
         },
         onPageFinishedForDevTools = { tabId ->
             if (tabId == _uiState.value.activeTabId && _uiState.value.devToolsState.isVisible) {
@@ -467,7 +472,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun resolvePendingWebPermission(userAllowed: Boolean, osGranted: Boolean) {
+    fun resolvePendingWebPermission(
+        userAllowed: Boolean,
+        osGranted: Boolean,
+        grantedCamera: Boolean = osGranted,
+        grantedMic: Boolean = osGranted
+    ) {
         val kind = pendingPermissionKind
         val domain = pendingPermissionDomain
         val geoCb = pendingGeoCallback
@@ -481,18 +491,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         pendingPermissionDomain = ""
         _uiState.update { it.copy(pendingWebPermission = null) }
 
-        val granted = userAllowed && osGranted
+        val allowCam = userAllowed && (kind == WebPermissionKind.CAMERA || kind == WebPermissionKind.CAMERA_AND_MICROPHONE) && grantedCamera
+        val allowMic = userAllowed && (kind == WebPermissionKind.MICROPHONE || kind == WebPermissionKind.CAMERA_AND_MICROPHONE) && grantedMic
+        val granted = when (kind) {
+            WebPermissionKind.LOCATION -> userAllowed && osGranted
+            WebPermissionKind.CAMERA -> allowCam
+            WebPermissionKind.MICROPHONE -> allowMic
+            WebPermissionKind.CAMERA_AND_MICROPHONE -> allowCam || allowMic
+            null -> false
+        }
         val mode = if (userAllowed) SitePermissionMode.ALLOW else SitePermissionMode.BLOCK
 
         if (domain.isNotBlank() && kind != null) {
             val current = repository.getSiteConfig(domain)
             val updated = when (kind) {
                 WebPermissionKind.LOCATION -> current.copy(locationPermission = mode)
-                WebPermissionKind.CAMERA -> current.copy(cameraPermission = mode)
-                WebPermissionKind.MICROPHONE -> current.copy(microphonePermission = mode)
+                WebPermissionKind.CAMERA -> current.copy(
+                    cameraPermission = if (userAllowed && grantedCamera) SitePermissionMode.ALLOW else SitePermissionMode.BLOCK
+                )
+                WebPermissionKind.MICROPHONE -> current.copy(
+                    microphonePermission = if (userAllowed && grantedMic) SitePermissionMode.ALLOW else SitePermissionMode.BLOCK
+                )
                 WebPermissionKind.CAMERA_AND_MICROPHONE -> current.copy(
-                    cameraPermission = mode,
-                    microphonePermission = mode
+                    cameraPermission = if (userAllowed && grantedCamera) SitePermissionMode.ALLOW else SitePermissionMode.BLOCK,
+                    microphonePermission = if (userAllowed && grantedMic) SitePermissionMode.ALLOW else SitePermissionMode.BLOCK
                 )
             }
             repository.saveSiteConfig(updated)
@@ -505,10 +527,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             if (granted) {
                 val allowedResources = webReq.resources.orEmpty().filter { res ->
                     when (res) {
-                        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
-                            kind == WebPermissionKind.CAMERA || kind == WebPermissionKind.CAMERA_AND_MICROPHONE
-                        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
-                            kind == WebPermissionKind.MICROPHONE || kind == WebPermissionKind.CAMERA_AND_MICROPHONE
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> allowCam
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> allowMic
                         PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID ->
                             repository.getSiteConfig(domain).protectedContentAllowed
                         else -> false
@@ -719,7 +739,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 try {
                     val code = conn.responseCode
                     if (code in 200..299) {
-                        conn.inputStream.bufferedReader().use { it.readText().take(45000) }
+                        conn.inputStream.use { BrowserUrlUtils.readTextBounded(it, 45_000) }
                             .ifBlank { "// Empty response" }
                     } else {
                         "// HTTP $code ${conn.responseMessage.orEmpty()}"
@@ -748,20 +768,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun executeConsoleJs(expression: String) {
         val trimmed = expression.trim()
         if (trimmed.isBlank()) return
-        val wv = webViewPool.getWebView(_uiState.value.activeTab.id) ?: return
+        val tabId = _uiState.value.activeTab.id
+        val wv = webViewPool.getWebView(tabId) ?: return
 
         val commandEntry = DevToolsConsoleEntry(
             level = "CMD",
             message = "> $trimmed",
             source = "Console REPL"
         )
-        _uiState.update { state ->
-            state.copy(
-                devToolsState = state.devToolsState.copy(
-                    consoleLogs = state.devToolsState.consoleLogs + commandEntry
-                )
-            )
-        }
+        appendConsoleEntry(tabId, commandEntry)
 
         val qExpr = JSONObject.quote(trimmed)
         wv.evaluateJavascript(
@@ -787,26 +802,73 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     message = if (ok) "<- $resultText" else "Uncaught $resultText",
                     source = "eval"
                 )
-                _uiState.update { state ->
-                    state.copy(
-                        devToolsState = state.devToolsState.copy(
-                            consoleLogs = state.devToolsState.consoleLogs + outputEntry
-                        )
-                    )
+                appendConsoleEntry(tabId, outputEntry)
+                if (tabId == _uiState.value.activeTabId) {
+                    refreshDevTools()
                 }
-                refreshDevTools()
             } catch (_: Exception) {
             }
         }
     }
 
+    private fun appendConsoleEntry(tabId: String, entry: DevToolsConsoleEntry, dedupLast: Boolean = false) {
+        val updated = synchronized(consoleLogsByTab) {
+            val currentLogs = consoleLogsByTab[tabId].orEmpty()
+            if (dedupLast && currentLogs.lastOrNull()?.let { it.message == entry.message && it.level == entry.level } == true) {
+                return
+            }
+            (currentLogs + entry).takeLast(200).also { consoleLogsByTab[tabId] = it }
+        }
+        _uiState.update { state ->
+            if (state.activeTabId == tabId) {
+                state.copy(devToolsState = state.devToolsState.copy(consoleLogs = updated))
+            } else {
+                state
+            }
+        }
+    }
+
+    private fun syncDevToolsLogsForTab(tabId: String) {
+        val logs = synchronized(consoleLogsByTab) { consoleLogsByTab[tabId].orEmpty() }
+        val network = synchronized(networkEntriesByTab) { networkEntriesByTab[tabId].orEmpty() }
+        _uiState.update { state ->
+            if (state.activeTabId == tabId) {
+                state.copy(
+                    devToolsState = state.devToolsState.copy(
+                        consoleLogs = logs,
+                        networkEntries = network
+                    )
+                )
+            } else {
+                state
+            }
+        }
+    }
+
+    private fun clearDevToolsLogsForTabs(tabIds: Iterable<String>) {
+        synchronized(consoleLogsByTab) {
+            tabIds.forEach { consoleLogsByTab.remove(it) }
+        }
+        synchronized(networkEntriesByTab) {
+            tabIds.forEach { networkEntriesByTab.remove(it) }
+        }
+    }
+
     fun clearConsoleLogs() {
+        val tabId = _uiState.value.activeTabId
+        synchronized(consoleLogsByTab) {
+            consoleLogsByTab.remove(tabId)
+        }
         _uiState.update { state ->
             state.copy(devToolsState = state.devToolsState.copy(consoleLogs = emptyList()))
         }
     }
 
     fun clearNetworkEntries() {
+        val tabId = _uiState.value.activeTabId
+        synchronized(networkEntriesByTab) {
+            networkEntriesByTab.remove(tabId)
+        }
         _uiState.update { state ->
             state.copy(devToolsState = state.devToolsState.copy(networkEntries = emptyList()))
         }
@@ -827,7 +889,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun handleConsoleLogFromJs(jsonStr: String) {
+    private fun handleConsoleLogFromJs(tabId: String, jsonStr: String) {
         try {
             val obj = JSONObject(jsonStr)
             val level = obj.optString("level", "LOG")
@@ -841,33 +903,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 source = source,
                 timestamp = ts
             )
-            _uiState.update { state ->
-                val currentLogs = state.devToolsState.consoleLogs
-                if (currentLogs.lastOrNull()?.let { it.message == entry.message && it.level == entry.level } == true) {
-                    state
-                } else {
-                    state.copy(
-                        devToolsState = state.devToolsState.copy(
-                            consoleLogs = (currentLogs + entry).takeLast(200)
-                        )
-                    )
-                }
-            }
+            appendConsoleEntry(tabId, entry, dedupLast = true)
         } catch (_: Exception) {
         }
     }
 
-    private fun handleNetworkEntryFromJs(jsonStr: String) {
+    private fun handleNetworkEntryFromJs(tabId: String, jsonStr: String) {
         try {
             val obj = JSONObject(jsonStr)
             val entry = parseSingleNetworkJson(obj) ?: return
-            _uiState.update { state ->
-                val updated = (listOf(entry) + state.devToolsState.networkEntries)
-                    .distinctBy { "${it.method}_${it.url}_${it.status}" }
+            val updated = synchronized(networkEntriesByTab) {
+                (listOf(entry) + networkEntriesByTab[tabId].orEmpty())
                     .take(150)
-                state.copy(
-                    devToolsState = state.devToolsState.copy(networkEntries = updated)
-                )
+                    .also { networkEntriesByTab[tabId] = it }
+            }
+            _uiState.update { state ->
+                if (state.activeTabId == tabId) {
+                    state.copy(devToolsState = state.devToolsState.copy(networkEntries = updated))
+                } else {
+                    state
+                }
             }
         } catch (_: Exception) {
         }
@@ -1163,6 +1218,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun closeTabGroup(groupId: String) {
         val tabsToClose = _uiState.value.tabs.filter { it.groupId == groupId }
         tabsToClose.forEach { webViewPool.removeAndDestroyTab(it.id) }
+        clearDevToolsLogsForTabs(tabsToClose.map { it.id })
         _uiState.update { state ->
             val remaining = state.tabs.filterNot { it.groupId == groupId }
             val remainingGroups = state.tabGroups.filterNot { it.id == groupId }
@@ -1192,6 +1248,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
+        val activeAfter = _uiState.value.activeTab
+        webViewPool.syncActiveTab(activeAfter)
+        syncDevToolsLogsForTab(activeAfter.id)
     }
 
     fun openNewTab(
@@ -1222,25 +1281,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeSheet = ActiveSheet.NONE
             )
         }
+        webViewPool.syncActiveTab(newTab)
+        syncDevToolsLogsForTab(newTab.id)
         if (!newTab.isHomePage) {
             webViewPool.loadUrl(newTab, normalizedUrl, referer)
         }
     }
 
     fun switchTab(tabId: String) {
-        if (_uiState.value.tabs.any { it.id == tabId }) {
-            webViewPool.captureTabPreview(_uiState.value.activeTab)
-            _uiState.update {
-                it.copy(
-                    activeTabId = tabId,
-                    openGroupPopupId = null,
-                    activeSheet = ActiveSheet.NONE,
-                    isFindInPageVisible = false
-                )
-            }
-            if (_uiState.value.devToolsState.isVisible) {
-                refreshDevTools()
-            }
+        val targetTab = _uiState.value.tabs.find { it.id == tabId } ?: return
+        webViewPool.captureTabPreview(_uiState.value.activeTab)
+        _uiState.update {
+            it.copy(
+                activeTabId = tabId,
+                openGroupPopupId = null,
+                activeSheet = ActiveSheet.NONE,
+                isFindInPageVisible = false
+            )
+        }
+        webViewPool.syncActiveTab(targetTab)
+        syncDevToolsLogsForTab(tabId)
+        if (_uiState.value.devToolsState.isVisible) {
+            refreshDevTools()
         }
     }
 
@@ -1249,6 +1311,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val duplicated = sourceTab.copy(
             id = java.util.UUID.randomUUID().toString(),
             title = "${sourceTab.title} (Copy)",
+            isLoading = !sourceTab.isHomePage,
+            progress = 0,
+            adsBlockedInTab = 0,
             canGoBack = false,
             canGoForward = false
         )
@@ -1260,6 +1325,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeSheet = ActiveSheet.NONE
             )
         }
+        webViewPool.syncActiveTab(duplicated)
+        syncDevToolsLogsForTab(duplicated.id)
         if (!duplicated.isHomePage) {
             webViewPool.loadUrl(duplicated, duplicated.url)
         }
@@ -1268,6 +1335,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeTab(tabId: String) {
         webViewPool.removeAndDestroyTab(tabId)
+        clearDevToolsLogsForTabs(listOf(tabId))
         _uiState.update { state ->
             val closedTab = state.tabs.find { it.id == tabId }
             val remainingRaw = state.tabs.filterNot { it.id == tabId }
@@ -1305,6 +1373,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
+        val activeAfter = _uiState.value.activeTab
+        webViewPool.syncActiveTab(activeAfter)
+        syncDevToolsLogsForTab(activeAfter.id)
     }
 
     fun closeAllTabs() {
@@ -1312,6 +1383,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         currentTabs.forEach { tab ->
             webViewPool.removeAndDestroyTab(tab.id)
         }
+        clearDevToolsLogsForTabs(currentTabs.map { it.id })
         val defaultZoom = preferences.value.defaultTextZoom
         val fresh = BrowserTab(
             title = "Netra Home",
@@ -1329,6 +1401,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 detectedVideo = null
             )
         }
+        webViewPool.syncActiveTab(fresh)
+        syncDevToolsLogsForTab(fresh.id)
         emitToast("All tabs closed")
     }
 
@@ -1445,16 +1519,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun goHome() {
         val active = _uiState.value.activeTab
-        webViewPool.getWebView(active.id)?.onPause()
+        webViewPool.pauseTab(active.id)
         closeDevTools()
-        updateTabById(active.id) {
-            it.copy(
-                url = NETRA_HOME_URL,
-                title = if (it.isIncognito) "Private Home" else "Netra Home",
-                isLoading = false,
-                progress = 0
-            )
-        }
+        val homeTab = active.copy(
+            url = NETRA_HOME_URL,
+            title = if (active.isIncognito) "Private Home" else "Netra Home",
+            isLoading = false,
+            progress = 0
+        )
+        updateTabById(active.id) { homeTab }
+        webViewPool.syncActiveTab(homeTab)
     }
 
     fun exitFullscreenVideo() {
@@ -1513,15 +1587,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 repository.setAdBlockEnabled(true)
             }
             repository.setAdBlockMode(mode)
-            val shieldJs = AdBlocker.buildCosmeticAdShieldJs(mode)
-            _uiState.value.tabs
-                .filter { !it.isHomePage }
-                .forEach { tab ->
-                    webViewPool.getWebView(tab.id)?.evaluateJavascript(shieldJs, null)
-                }
+            reinjectCosmeticShield(mode)
             val totalRules = AdBlocker.getTotalRuleCount(mode)
             emitToast("${mode.displayName} Activated ($totalRules filter rules)")
         }
+    }
+
+    private fun reinjectCosmeticShield(mode: AdBlockMode = preferences.value.adBlockMode) {
+        if (!preferences.value.isAdBlockEnabled) return
+        val shieldJs = AdBlocker.buildCosmeticAdShieldJs(mode)
+        _uiState.value.tabs
+            .filter { !it.isHomePage }
+            .forEach { tab ->
+                val cfg = repository.getSiteConfig(BrowserUrlUtils.extractDomain(tab.url))
+                if (cfg.isAdBlockEnabled) {
+                    webViewPool.getWebView(tab.id)?.evaluateJavascript(shieldJs, null)
+                }
+            }
+    }
+
+    fun addCustomAdRule(rule: String) {
+        val clean = rule.trim()
+        if (clean.isEmpty()) return
+        repository.addCustomAdRule(clean)
+        reinjectCosmeticShield()
+        emitToast("Custom rule added")
+    }
+
+    fun removeCustomAdRule(rule: String) {
+        repository.removeCustomAdRule(rule)
+        reinjectCosmeticShield()
+        emitToast("Custom rule removed")
     }
 
     fun toggleDarkMode() {
@@ -1608,6 +1704,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             loadUrlOrSearch(entry.url.ifBlank { "https://${entry.domain}" })
             _uiState.update { it.copy(activeSheet = ActiveSheet.NONE) }
             emitToast("Opening ${entry.domain}…")
+            return
+        }
+        val activeDomain = BrowserUrlUtils.extractDomain(active.url).lowercase().removePrefix("www.")
+        val entryDomain = entry.domain.trim().lowercase().removePrefix("www.")
+        val domainMatches = activeDomain.isNotBlank() && entryDomain.isNotBlank() && (
+            activeDomain == entryDomain ||
+                activeDomain.endsWith(".$entryDomain") ||
+                entryDomain.endsWith(".$activeDomain")
+            )
+        if (!domainMatches) {
+            loadUrlOrSearch(entry.url.ifBlank { "https://${entry.domain}" })
+            _uiState.update { it.copy(activeSheet = ActiveSheet.NONE) }
+            emitToast("Opening ${entry.domain} (domain mismatch for autofill)")
             return
         }
         val triggered = webViewPool.autofillCredentials(active.id, entry.username, entry.password)
@@ -1759,6 +1868,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteBookmark(id: Long) {
         viewModelScope.launch { repository.removeBookmarkById(id) }
+    }
+
+    fun updateBookmark(id: Long, title: String, rawUrl: String) {
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isEmpty()) return
+        val normalized = BrowserUrlUtils.normalizeInputToUrl(cleanUrl)
+        val domain = BrowserUrlUtils.extractDomain(normalized)
+        viewModelScope.launch {
+            repository.updateBookmark(
+                id = id,
+                title = title.trim().ifBlank { domain },
+                url = normalized,
+                domain = domain
+            )
+            emitToast("Bookmark updated")
+        }
+    }
+
+    fun openDownloadsFolder() {
+        downloadHelper.openDownloadsFolder().onFailure { err ->
+            emitToast(err.localizedMessage ?: "Unable to open downloads folder")
+        }
     }
 
     fun deleteHistoryItem(id: Long) {
@@ -2109,5 +2240,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         super.onCleared()
         stopBackgroundPlayer()
+        webViewPool.destroyAll()
     }
 }

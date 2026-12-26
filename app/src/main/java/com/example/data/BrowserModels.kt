@@ -83,12 +83,6 @@ data class DownloadItemEntity(
         }
 }
 
-enum class DownloadFilterTab {
-    ONGOING,
-    SUCCESS,
-    FAILURE
-}
-
 enum class AppLanguage(
     val code: String,
     val labelEn: String,
@@ -438,6 +432,5 @@ enum class ActiveSheet {
     VIDEO_LONG_PRESS,
     CLEAR_DATA_DIALOG,
     ADD_SHORTCUT_DIALOG,
-    SSL_INFO_DIALOG,
-    QR_SCANNER
+    SSL_INFO_DIALOG
 }

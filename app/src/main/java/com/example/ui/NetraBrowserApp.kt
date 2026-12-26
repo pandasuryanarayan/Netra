@@ -2,11 +2,13 @@ package com.example.ui
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PersistableBundle
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -104,6 +106,7 @@ fun NetraBrowserApp(
     val shortcuts by viewModel.shortcuts.collectAsStateWithLifecycle()
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     val savedPasswords by viewModel.savedPasswords.collectAsStateWithLifecycle()
+    val customAdRules by viewModel.customAdRules.collectAsStateWithLifecycle()
 
     val activeTab = uiState.activeTab
     val isBookmarked = remember(bookmarks, activeTab.url) {
@@ -166,8 +169,23 @@ fun NetraBrowserApp(
     val webRuntimePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val anyGranted = results.values.any { it }
-        viewModel.resolvePendingWebPermission(userAllowed = true, osGranted = anyGranted)
+        val kind = uiState.pendingWebPermission?.kind
+        val fine = results[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        val coarse = results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        val cam = results[Manifest.permission.CAMERA] == true
+        val mic = results[Manifest.permission.RECORD_AUDIO] == true
+        when (kind) {
+            WebPermissionKind.LOCATION ->
+                viewModel.resolvePendingWebPermission(userAllowed = true, osGranted = fine || coarse)
+            WebPermissionKind.CAMERA ->
+                viewModel.resolvePendingWebPermission(userAllowed = true, osGranted = cam, grantedCamera = cam, grantedMic = false)
+            WebPermissionKind.MICROPHONE ->
+                viewModel.resolvePendingWebPermission(userAllowed = true, osGranted = mic, grantedCamera = false, grantedMic = mic)
+            WebPermissionKind.CAMERA_AND_MICROPHONE ->
+                viewModel.resolvePendingWebPermission(userAllowed = true, osGranted = cam || mic, grantedCamera = cam, grantedMic = mic)
+            null ->
+                viewModel.resolvePendingWebPermission(userAllowed = false, osGranted = false)
+        }
     }
 
     val requestOsPermissionsForWebKind: (WebPermissionKind) -> Unit = { kind ->
@@ -521,7 +539,8 @@ fun NetraBrowserApp(
                                     }
                                 },
                                 onDeleteDownload = viewModel.downloadHelper::deleteDownload,
-                                onDismiss = viewModel::dismissSheet
+                                onDismiss = viewModel::dismissSheet,
+                                onOpenFolder = { viewModel.openDownloadsFolder() }
                             )
                         }
 
@@ -536,6 +555,9 @@ fun NetraBrowserApp(
                                 onDismiss = viewModel::dismissSheet,
                                 onAddBookmark = { title, url ->
                                     viewModel.addCustomBookmark(title, url)
+                                },
+                                onUpdateBookmark = { id, title, url ->
+                                    viewModel.updateBookmark(id, title, url)
                                 },
                                 onOpenAllBookmarks = { urls ->
                                     viewModel.dismissSheet()
@@ -564,6 +586,19 @@ fun NetraBrowserApp(
                         }
 
                         ActiveSheet.BLOCKED_ADS -> {
+                            val currentSiteDomain = remember(activeTab.url) {
+                                BrowserUrlUtils.extractDomain(activeTab.url)
+                            }
+                            val currentSiteConfig = remember(siteConfigs, currentSiteDomain) {
+                                viewModel.getSiteConfigForUrl(activeTab.url)
+                            }
+                            val isHttpPage = activeTab.url.startsWith("http://", ignoreCase = true) ||
+                                activeTab.url.startsWith("https://", ignoreCase = true)
+                            val isSiteAdBlockOn = if (isHttpPage) {
+                                preferences.isAdBlockEnabled && currentSiteConfig.isAdBlockEnabled
+                            } else {
+                                preferences.isAdBlockEnabled
+                            }
                             BlockedAdsSheet(
                                 blockedAds = uiState.blockedAdsLog,
                                 isAdBlockEnabled = preferences.isAdBlockEnabled,
@@ -578,11 +613,27 @@ fun NetraBrowserApp(
                                 },
                                 onClearLog = viewModel::clearBlockedAdsLog,
                                 onDismiss = viewModel::dismissSheet,
-                                currentSiteUrl = activeTab.url
+                                currentSiteUrl = activeTab.url,
+                                isSiteAdBlockEnabled = isSiteAdBlockOn,
+                                customRules = customAdRules,
+                                onToggleSiteAdBlock = {
+                                    if (isHttpPage) {
+                                        viewModel.updateSiteConfig(activeTab.url, reloadPage = true) { cfg ->
+                                            cfg.copy(isAdBlockEnabled = !cfg.isAdBlockEnabled)
+                                        }
+                                        val nextOn = !currentSiteConfig.isAdBlockEnabled
+                                        viewModel.emitToast(
+                                            if (nextOn) "Ad-Block resumed on $currentSiteDomain"
+                                            else "Ad-Block paused on $currentSiteDomain"
+                                        )
+                                    } else {
+                                        viewModel.toggleAdBlock()
+                                    }
+                                },
+                                onAddCustomRule = viewModel::addCustomAdRule,
+                                onRemoveCustomRule = viewModel::removeCustomAdRule
                             )
                         }
-
-                        ActiveSheet.QR_SCANNER -> viewModel.dismissSheet()
 
                         ActiveSheet.MENU -> {
                             BrowserMenuSheet(
@@ -604,7 +655,7 @@ fun NetraBrowserApp(
                                 onDeletePassword = viewModel::deleteSavedPassword,
                                 onAutofillPassword = viewModel::autofillSavedPassword,
                                 onCopyPasswordText = { label, text ->
-                                    copyTextToClipboard(context, label, text)
+                                    copyTextToClipboard(context, label, text, isSensitive = true)
                                     viewModel.emitToast("$label copied to clipboard")
                                 },
                                 onGeneratePassword = { viewModel.generateStrongPassword() },
@@ -639,7 +690,13 @@ fun NetraBrowserApp(
 
                         ActiveSheet.CLEAR_DATA_DIALOG -> {
                             ClearBrowsingDataDialog(
-                                onConfirmClear = viewModel::clearBrowsingData,
+                                onConfirmClear = { clearHistory, clearCookies, clearCache ->
+                                    viewModel.clearBrowsingData(
+                                        clearHistory = clearHistory,
+                                        clearCache = clearCache,
+                                        clearCookies = clearCookies
+                                    )
+                                },
                                 onDismiss = viewModel::dismissSheet
                             )
                         }
@@ -827,9 +884,25 @@ fun NetraBrowserApp(
     }
 }
 
-private fun copyTextToClipboard(context: Context, label: String, text: String) {
+private fun copyTextToClipboard(
+    context: Context,
+    label: String,
+    text: String,
+    isSensitive: Boolean = false
+) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (isSensitive) {
+        val extras = PersistableBundle().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            } else {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        clip.description.extras = extras
+    }
+    clipboard.setPrimaryClip(clip)
 }
 
 private fun shareUrl(context: Context, title: String, url: String) {

@@ -4,13 +4,19 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class BrowserDao(private val dbHelper: NetraSqliteHelper) {
+    private val ioDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val daoScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
     private val _bookmarks = MutableStateFlow<List<BookmarkEntity>>(emptyList())
     private val _history = MutableStateFlow<List<HistoryEntity>>(emptyList())
     private val _shortcuts = MutableStateFlow<List<QuickShortcutEntity>>(emptyList())
@@ -18,11 +24,13 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
     private val _passwords = MutableStateFlow<List<SavedPasswordEntity>>(emptyList())
 
     init {
-        refreshBookmarks()
-        refreshHistory()
-        refreshShortcuts()
-        refreshDownloads()
-        refreshPasswords()
+        daoScope.launch {
+            refreshBookmarks()
+            refreshHistory()
+            refreshShortcuts()
+            refreshDownloads()
+            refreshPasswords()
+        }
     }
 
     private fun refreshBookmarks() {
@@ -124,22 +132,49 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
 
     private fun refreshPasswords() {
         val list = mutableListOf<SavedPasswordEntity>()
+        val migrations = mutableListOf<Pair<Long, String>>()
         dbHelper.readableDatabase.rawQuery(
             "SELECT id, siteName, domain, url, username, password, updatedAt FROM passwords ORDER BY updatedAt DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
+                val id = c.getLong(0)
+                val storedPassword = c.getString(5) ?: ""
+                val plainPassword = if (PasswordCrypto.isEncrypted(storedPassword)) {
+                    PasswordCrypto.decrypt(storedPassword)
+                } else {
+                    if (storedPassword.isNotEmpty()) {
+                        val encrypted = PasswordCrypto.encrypt(storedPassword)
+                        if (PasswordCrypto.isEncrypted(encrypted)) {
+                            migrations.add(id to encrypted)
+                        }
+                    }
+                    storedPassword
+                }
                 list.add(
                     SavedPasswordEntity(
-                        id = c.getLong(0),
+                        id = id,
                         siteName = c.getString(1) ?: "",
                         domain = c.getString(2) ?: "",
                         url = c.getString(3) ?: "",
                         username = c.getString(4) ?: "",
-                        password = c.getString(5) ?: "",
+                        password = plainPassword,
                         updatedAt = c.getLong(6)
                     )
                 )
+            }
+        }
+        if (migrations.isNotEmpty()) {
+            val db = dbHelper.writableDatabase
+            db.beginTransaction()
+            try {
+                for ((rowId, encryptedPw) in migrations) {
+                    val cv = ContentValues().apply { put("password", encryptedPw) }
+                    db.update("passwords", cv, "id = ?", arrayOf(rowId.toString()))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
         }
         _passwords.value = list
@@ -148,7 +183,7 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
     // Bookmarks
     fun getAllBookmarks(): Flow<List<BookmarkEntity>> = _bookmarks.asStateFlow()
 
-    suspend fun insertBookmark(bookmark: BookmarkEntity): Long = withContext(Dispatchers.IO) {
+    suspend fun insertBookmark(bookmark: BookmarkEntity): Long = withContext(ioDispatcher) {
         val cv = ContentValues().apply {
             if (bookmark.id > 0) put("id", bookmark.id)
             put("title", bookmark.title)
@@ -163,12 +198,22 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
         rowId
     }
 
-    suspend fun deleteBookmarkById(id: Long) = withContext(Dispatchers.IO) {
+    suspend fun updateBookmark(id: Long, title: String, url: String, domain: String) = withContext(ioDispatcher) {
+        val cv = ContentValues().apply {
+            put("title", title)
+            put("url", url)
+            put("domain", domain)
+        }
+        dbHelper.writableDatabase.update("bookmarks", cv, "id = ?", arrayOf(id.toString()))
+        refreshBookmarks()
+    }
+
+    suspend fun deleteBookmarkById(id: Long) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("bookmarks", "id = ?", arrayOf(id.toString()))
         refreshBookmarks()
     }
 
-    suspend fun deleteBookmarkByUrl(url: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteBookmarkByUrl(url: String) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("bookmarks", "url = ?", arrayOf(url))
         refreshBookmarks()
     }
@@ -176,7 +221,8 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
     // History
     fun getAllHistory(): Flow<List<HistoryEntity>> = _history.asStateFlow()
 
-    suspend fun insertHistory(history: HistoryEntity): Long = withContext(Dispatchers.IO) {
+    suspend fun insertHistory(history: HistoryEntity): Long = withContext(ioDispatcher) {
+        val db = dbHelper.writableDatabase
         val cv = ContentValues().apply {
             if (history.id > 0) put("id", history.id)
             put("title", history.title)
@@ -184,19 +230,22 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
             put("domain", history.domain)
             put("visitedAt", history.visitedAt)
         }
-        val rowId = dbHelper.writableDatabase.insertWithOnConflict(
+        val rowId = db.insertWithOnConflict(
             "history", null, cv, SQLiteDatabase.CONFLICT_REPLACE
+        )
+        db.execSQL(
+            "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY visitedAt DESC LIMIT 500)"
         )
         refreshHistory()
         rowId
     }
 
-    suspend fun deleteHistoryById(id: Long) = withContext(Dispatchers.IO) {
+    suspend fun deleteHistoryById(id: Long) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("history", "id = ?", arrayOf(id.toString()))
         refreshHistory()
     }
 
-    suspend fun clearAllHistory() = withContext(Dispatchers.IO) {
+    suspend fun clearAllHistory() = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("history", null, null)
         refreshHistory()
     }
@@ -204,13 +253,13 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
     // Quick Shortcuts
     fun getAllShortcuts(): Flow<List<QuickShortcutEntity>> = _shortcuts.asStateFlow()
 
-    suspend fun getShortcutsCount(): Int = withContext(Dispatchers.IO) {
+    suspend fun getShortcutsCount(): Int = withContext(ioDispatcher) {
         dbHelper.readableDatabase.rawQuery("SELECT COUNT(*) FROM shortcuts", null).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         }
     }
 
-    suspend fun insertShortcuts(shortcuts: List<QuickShortcutEntity>) = withContext(Dispatchers.IO) {
+    suspend fun insertShortcuts(shortcuts: List<QuickShortcutEntity>) = withContext(ioDispatcher) {
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -225,7 +274,7 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
         refreshShortcuts()
     }
 
-    suspend fun insertShortcut(shortcut: QuickShortcutEntity): Long = withContext(Dispatchers.IO) {
+    suspend fun insertShortcut(shortcut: QuickShortcutEntity): Long = withContext(ioDispatcher) {
         val rowId = dbHelper.writableDatabase.insertWithOnConflict(
             "shortcuts", null, shortcutValues(shortcut, includeId = shortcut.id > 0), SQLiteDatabase.CONFLICT_REPLACE
         )
@@ -233,14 +282,14 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
         rowId
     }
 
-    suspend fun updateShortcut(shortcut: QuickShortcutEntity) = withContext(Dispatchers.IO) {
+    suspend fun updateShortcut(shortcut: QuickShortcutEntity) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.update(
             "shortcuts", shortcutValues(shortcut, includeId = false), "id = ?", arrayOf(shortcut.id.toString())
         )
         refreshShortcuts()
     }
 
-    suspend fun deleteShortcutById(id: Long) = withContext(Dispatchers.IO) {
+    suspend fun deleteShortcutById(id: Long) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("shortcuts", "id = ?", arrayOf(id.toString()))
         refreshShortcuts()
     }
@@ -259,15 +308,15 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
     // Downloads
     fun getAllDownloads(): Flow<List<DownloadItemEntity>> = _downloads.asStateFlow()
 
-    suspend fun getDownloadById(id: Long): DownloadItemEntity? = withContext(Dispatchers.IO) {
+    suspend fun getDownloadById(id: Long): DownloadItemEntity? = withContext(ioDispatcher) {
         _downloads.value.find { it.id == id }
     }
 
-    suspend fun getActiveDownloads(): List<DownloadItemEntity> = withContext(Dispatchers.IO) {
+    suspend fun getActiveDownloads(): List<DownloadItemEntity> = withContext(ioDispatcher) {
         _downloads.value.filter { it.status == "PENDING" || it.status == "RUNNING" }
     }
 
-    suspend fun insertDownload(item: DownloadItemEntity): Long = withContext(Dispatchers.IO) {
+    suspend fun insertDownload(item: DownloadItemEntity): Long = withContext(ioDispatcher) {
         val rowId = dbHelper.writableDatabase.insertWithOnConflict(
             "downloads", null, downloadValues(item, includeId = item.id > 0), SQLiteDatabase.CONFLICT_REPLACE
         )
@@ -275,14 +324,14 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
         rowId
     }
 
-    suspend fun updateDownload(item: DownloadItemEntity) = withContext(Dispatchers.IO) {
+    suspend fun updateDownload(item: DownloadItemEntity) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.update(
             "downloads", downloadValues(item, includeId = false), "id = ?", arrayOf(item.id.toString())
         )
         refreshDownloads()
     }
 
-    suspend fun deleteDownloadById(id: Long) = withContext(Dispatchers.IO) {
+    suspend fun deleteDownloadById(id: Long) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("downloads", "id = ?", arrayOf(id.toString()))
         refreshDownloads()
     }
@@ -310,7 +359,7 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
     // Passwords
     fun getAllPasswords(): Flow<List<SavedPasswordEntity>> = _passwords.asStateFlow()
 
-    suspend fun upsertPassword(entry: SavedPasswordEntity): Long = withContext(Dispatchers.IO) {
+    suspend fun upsertPassword(entry: SavedPasswordEntity): Long = withContext(ioDispatcher) {
         val normalizedDomain = entry.domain.trim().lowercase().removePrefix("www.")
         val existingId: Long = if (entry.id > 0L) {
             entry.id
@@ -322,12 +371,13 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
                 if (c.moveToFirst()) c.getLong(0) else 0L
             }
         }
+        val encryptedPassword = PasswordCrypto.encrypt(entry.password)
         val cv = ContentValues().apply {
             put("siteName", entry.siteName.ifBlank { normalizedDomain })
             put("domain", normalizedDomain)
             put("url", entry.url)
             put("username", entry.username.trim())
-            put("password", entry.password)
+            put("password", encryptedPassword)
             put("updatedAt", entry.updatedAt)
         }
         val resultId = if (existingId > 0L) {
@@ -340,12 +390,12 @@ class BrowserDao(private val dbHelper: NetraSqliteHelper) {
         resultId
     }
 
-    suspend fun deletePasswordById(id: Long) = withContext(Dispatchers.IO) {
+    suspend fun deletePasswordById(id: Long) = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("passwords", "id = ?", arrayOf(id.toString()))
         refreshPasswords()
     }
 
-    suspend fun clearAllPasswords() = withContext(Dispatchers.IO) {
+    suspend fun clearAllPasswords() = withContext(ioDispatcher) {
         dbHelper.writableDatabase.delete("passwords", null, null)
         refreshPasswords()
     }

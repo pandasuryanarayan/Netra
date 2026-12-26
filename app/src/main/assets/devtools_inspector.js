@@ -414,9 +414,24 @@ var url = (typeof input === 'string') ? input : (input && input.url ? input.url 
 var method = (init && init.method) ? init.method.toUpperCase() : ((input && input.method) ? input.method.toUpperCase() : 'GET');
 return origFetch.apply(this, arguments).then(function (response) {
 var duration = Date.now() - startMs;
-var clone = response.clone();
 var contentType = response.headers.get('content-type') || 'application/octet-stream';
 var contentLen = parseInt(response.headers.get('content-length') || '0', 10) || 0;
+var isTextLike = /text\/|json|xml|javascript|html|css|svg/i.test(contentType);
+if (!isTextLike || contentLen > 262144) {
+sendNetworkEntry({
+url: url,
+method: method,
+status: response.status || 200,
+initiatorType: 'fetch',
+mimeType: contentType.split(';')[0],
+sizeBytes: contentLen,
+durationMs: duration,
+responsePreview: '',
+timestamp: startMs
+});
+return response;
+}
+var clone = response.clone();
 clone.text().then(function (bodyText) {
 sendNetworkEntry({
 url: url,

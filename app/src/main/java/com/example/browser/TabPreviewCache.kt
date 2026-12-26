@@ -40,6 +40,8 @@ import kotlinx.coroutines.withContext
 object TabPreviewCache {
     private const val PREVIEW_WIDTH_PX = 420
     private const val PREVIEW_HEIGHT_PX = 280
+    private const val MAX_DISK_PREVIEW_FILES = 40
+    private const val MAX_PREVIEW_BYTES = 2 * 1024 * 1024
 
     private val tabMemoryCache = object : LruCache<String, ImageBitmap>(32) {}
     private val urlMemoryCache = object : LruCache<String, ImageBitmap>(48) {}
@@ -60,14 +62,30 @@ object TabPreviewCache {
         return "${safe}_${cleaned.hashCode().toUInt().toString(16)}"
     }
 
-    private fun getCacheFile(context: Context, urlKey: String): File {
+    private fun getCacheDir(context: Context): File {
         val dir = File(context.filesDir, "tab_previews")
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, "$urlKey.jpg")
+        return dir
     }
 
-    fun getFromMemory(tabId: String, rawUrl: String): ImageBitmap? {
+    private fun getCacheFile(context: Context, urlKey: String): File {
+        return File(getCacheDir(context), "$urlKey.jpg")
+    }
+
+    private fun pruneDiskCacheIfNeeded(dir: File) {
+        try {
+            val files = dir.listFiles() ?: return
+            if (files.size <= MAX_DISK_PREVIEW_FILES) return
+            files.sortedBy { it.lastModified() }
+                .take(files.size - MAX_DISK_PREVIEW_FILES)
+                .forEach { it.delete() }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun getFromMemory(tabId: String, rawUrl: String, isIncognito: Boolean = false): ImageBitmap? {
         tabMemoryCache.get(tabId)?.let { return it }
+        if (isIncognito) return null
         val urlKey = normalizeUrlKey(rawUrl)
         if (urlKey.isNotBlank()) {
             urlMemoryCache.get(urlKey)?.let { return it }
@@ -77,6 +95,19 @@ object TabPreviewCache {
 
     fun removeTabPreview(tabId: String) {
         tabMemoryCache.remove(tabId)
+    }
+
+    fun clearAll(context: Context) {
+        tabMemoryCache.evictAll()
+        urlMemoryCache.evictAll()
+        ioScope.launch {
+            try {
+                val dir = File(context.applicationContext.filesDir, "tab_previews")
+                dir.listFiles()?.forEach { it.delete() }
+            } catch (_: Throwable) {
+            }
+        }
+        _versionFlow.value = _versionFlow.value + 1L
     }
 
     fun captureWebView(
@@ -111,22 +142,24 @@ object TabPreviewCache {
 
             if (isBlankFrame(bitmap)) {
                 bitmap.recycle()
-                return getFromMemory(tabId, url)
+                return getFromMemory(tabId, url, isIncognito)
             }
 
             val img = bitmap.asImageBitmap()
             tabMemoryCache.put(tabId, img)
-            val urlKey = normalizeUrlKey(url)
-            if (urlKey.isNotBlank()) {
-                urlMemoryCache.put(urlKey, img)
-                if (!isIncognito) {
+            if (!isIncognito) {
+                val urlKey = normalizeUrlKey(url)
+                if (urlKey.isNotBlank()) {
+                    urlMemoryCache.put(urlKey, img)
                     val appCtx = context.applicationContext
                     ioScope.launch {
                         try {
-                            val file = getCacheFile(appCtx, urlKey)
+                            val dir = getCacheDir(appCtx)
+                            val file = File(dir, "$urlKey.jpg")
                             FileOutputStream(file).use { out ->
                                 bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
                             }
+                            pruneDiskCacheIfNeeded(dir)
                         } catch (_: Throwable) {
                         }
                     }
@@ -163,7 +196,10 @@ object TabPreviewCache {
         rawUrl: String,
         isIncognito: Boolean = false
     ): ImageBitmap? = withContext(Dispatchers.IO) {
-        getFromMemory(tabId, rawUrl)?.let { return@withContext it }
+        if (isIncognito) {
+            return@withContext tabMemoryCache.get(tabId)
+        }
+        getFromMemory(tabId, rawUrl, isIncognito = false)?.let { return@withContext it }
         val urlKey = normalizeUrlKey(rawUrl)
         if (urlKey.isBlank()) return@withContext null
 
@@ -178,7 +214,7 @@ object TabPreviewCache {
         }
 
         if (!inFlightKeys.add(urlKey)) {
-            return@withContext getFromMemory(tabId, rawUrl)
+            return@withContext getFromMemory(tabId, rawUrl, isIncognito = false)
         }
 
         try {
@@ -190,13 +226,13 @@ object TabPreviewCache {
             for (endpoint in endpoints) {
                 val downloaded = downloadPreviewBitmap(endpoint)
                 if (downloaded != null && !isBlankFrame(downloaded)) {
-                    if (!isIncognito) {
-                        try {
-                            FileOutputStream(diskFile).use { out ->
-                                downloaded.compress(Bitmap.CompressFormat.JPEG, 82, out)
-                            }
-                        } catch (_: Throwable) {
+                    try {
+                        val dir = getCacheDir(context)
+                        FileOutputStream(File(dir, "$urlKey.jpg")).use { out ->
+                            downloaded.compress(Bitmap.CompressFormat.JPEG, 82, out)
                         }
+                        pruneDiskCacheIfNeeded(dir)
+                    } catch (_: Throwable) {
                     }
                     val img = downloaded.asImageBitmap()
                     tabMemoryCache.put(tabId, img)
@@ -236,8 +272,10 @@ object TabPreviewCache {
             if (conn.responseCode !in 200..299) return null
             val contentType = conn.contentType?.lowercase() ?: ""
             if (contentType.contains("gif")) return null
-            val bytes = conn.inputStream.use { it.readBytes() }
-            if (bytes.size < 512 || bytes.size > 2 * 1024 * 1024) return null
+            val bytes = conn.inputStream.use {
+                BrowserUrlUtils.readBytesBounded(it, MAX_PREVIEW_BYTES)
+            } ?: return null
+            if (bytes.size < 512) return null
             val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
             if (raw.width <= 16 || raw.height <= 16) return null
             val scaled = Bitmap.createScaledBitmap(raw, PREVIEW_WIDTH_PX, PREVIEW_HEIGHT_PX, true)
@@ -257,19 +295,19 @@ object TabPreviewCache {
 @Composable
 fun rememberTabPreview(context: Context, tab: com.example.data.BrowserTab): State<ImageBitmap?> {
     val version by TabPreviewCache.versionFlow.collectAsState()
-    val state = remember(tab.id, tab.url) {
-        mutableStateOf(TabPreviewCache.getFromMemory(tab.id, tab.url))
+    val state = remember(tab.id, tab.url, tab.isIncognito) {
+        mutableStateOf(TabPreviewCache.getFromMemory(tab.id, tab.url, tab.isIncognito))
     }
-    LaunchedEffect(tab.id, tab.url, version) {
-        val mem = TabPreviewCache.getFromMemory(tab.id, tab.url)
+    LaunchedEffect(tab.id, tab.url, tab.isIncognito, version) {
+        val mem = TabPreviewCache.getFromMemory(tab.id, tab.url, tab.isIncognito)
         if (mem != null) {
             state.value = mem
-        } else if (!tab.isHomePage) {
+        } else if (!tab.isHomePage && !tab.isIncognito) {
             state.value = TabPreviewCache.loadOrFetchOnce(
                 context = context.applicationContext,
                 tabId = tab.id,
                 rawUrl = tab.url,
-                isIncognito = tab.isIncognito
+                isIncognito = false
             )
         }
     }

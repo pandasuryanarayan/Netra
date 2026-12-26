@@ -95,6 +95,10 @@ class NetraWebViewPool(
     private val webViews = mutableMapOf<String, WebView>()
     private val tabStates = ConcurrentHashMap<String, BrowserTab>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingPreviewRunnables = mutableMapOf<String, List<Runnable>>()
+    private val lastProgressInjectTier = mutableMapOf<String, Int>()
+    private val lastResourceInjectMs = mutableMapOf<String, Long>()
+    @Volatile private var activeTabId: String? = null
 
     private val defaultSystemMobileUserAgent: String by lazy {
         try {
@@ -679,6 +683,7 @@ class NetraWebViewPool(
 
         val siteDomain = BrowserUrlUtils.extractDomain(tab.url)
         val siteConfig = siteConfigProvider(siteDomain)
+        webView.settings.allowFileAccess = tab.url.startsWith("file://", ignoreCase = true)
         applySiteConfig(webView, tab, siteConfig)
     }
 
@@ -734,22 +739,25 @@ class NetraWebViewPool(
 
         try {
             val cm = CookieManager.getInstance()
+            val isActiveOrUnset = activeTabId == null || activeTabId == tab.id
             if (tab.isIncognito) {
-                cm.setAcceptCookie(false)
                 cm.setAcceptThirdPartyCookies(webView, false)
+                if (isActiveOrUnset) {
+                    cm.setAcceptCookie(false)
+                }
             } else {
                 when (config.cookiePolicy) {
                     SiteCookiePolicy.ALLOW_ALL -> {
-                        cm.setAcceptCookie(true)
                         cm.setAcceptThirdPartyCookies(webView, true)
+                        if (isActiveOrUnset) cm.setAcceptCookie(true)
                     }
                     SiteCookiePolicy.BLOCK_THIRD_PARTY -> {
-                        cm.setAcceptCookie(true)
                         cm.setAcceptThirdPartyCookies(webView, false)
+                        if (isActiveOrUnset) cm.setAcceptCookie(true)
                     }
                     SiteCookiePolicy.BLOCK_ALL -> {
-                        cm.setAcceptCookie(false)
                         cm.setAcceptThirdPartyCookies(webView, false)
+                        if (isActiveOrUnset) cm.setAcceptCookie(false)
                     }
                 }
             }
@@ -810,9 +818,54 @@ class NetraWebViewPool(
         TabPreviewCache.captureWebView(context, tab.id, tab.url, webView, tab.isIncognito)
     }
 
+    private fun cancelPendingPreviews(tabId: String) {
+        pendingPreviewRunnables.remove(tabId)?.forEach { mainHandler.removeCallbacks(it) }
+    }
+
+    fun syncActiveTab(activeTab: BrowserTab) {
+        activeTabId = activeTab.id
+        tabStates[activeTab.id] = activeTab
+        for ((id, wv) in webViews) {
+            try {
+                if (id == activeTab.id && !activeTab.isHomePage) {
+                    wv.onResume()
+                } else {
+                    wv.onPause()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val activeWv = webViews[activeTab.id]
+        if (activeWv != null) {
+            applySiteConfig(
+                activeWv,
+                activeTab,
+                siteConfigProvider(BrowserUrlUtils.extractDomain(activeTab.url))
+            )
+        } else {
+            try {
+                val cm = CookieManager.getInstance()
+                val cfg = siteConfigProvider(BrowserUrlUtils.extractDomain(activeTab.url))
+                cm.setAcceptCookie(!activeTab.isIncognito && cfg.cookiePolicy != SiteCookiePolicy.BLOCK_ALL)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun pauseTab(tabId: String) {
+        try {
+            webViews[tabId]?.onPause()
+        } catch (_: Exception) {
+        }
+    }
+
     fun removeAndDestroyTab(tabId: String) {
+        cancelPendingPreviews(tabId)
+        lastProgressInjectTier.remove(tabId)
+        lastResourceInjectMs.remove(tabId)
         TabPreviewCache.removeTabPreview(tabId)
         tabStates.remove(tabId)
+        if (activeTabId == tabId) activeTabId = null
         val webView = webViews.remove(tabId) ?: return
         try {
             (webView.parent as? ViewGroup)?.removeView(webView)
@@ -825,6 +878,17 @@ class NetraWebViewPool(
         }
     }
 
+    fun destroyAll() {
+        val ids = webViews.keys.toList()
+        ids.forEach { removeAndDestroyTab(it) }
+        pendingPreviewRunnables.keys.toList().forEach { cancelPendingPreviews(it) }
+        webViews.clear()
+        tabStates.clear()
+        lastProgressInjectTier.clear()
+        lastResourceInjectMs.clear()
+        activeTabId = null
+    }
+
     fun clearAllBrowsingData(clearCache: Boolean, clearCookies: Boolean) {
         webViews.values.forEach { wv ->
             if (clearCache) {
@@ -832,6 +896,9 @@ class NetraWebViewPool(
                 wv.clearFormData()
             }
             wv.clearHistory()
+        }
+        if (clearCache) {
+            TabPreviewCache.clearAll(context)
         }
         if (clearCookies) {
             try {
@@ -867,7 +934,7 @@ class NetraWebViewPool(
         settings.domStorageEnabled = !initialTab.isIncognito && initialSiteConfig.domStorageEnabled
         settings.databaseEnabled = !initialTab.isIncognito && initialSiteConfig.domStorageEnabled
         settings.mediaPlaybackRequiresUserGesture = !initialSiteConfig.autoplayEnabled
-        settings.allowFileAccess = true
+        settings.allowFileAccess = initialTab.url.startsWith("file://", ignoreCase = true)
         settings.allowContentAccess = true
         settings.loadsImagesAutomatically = initialSiteConfig.imagesEnabled
         settings.blockNetworkImage = !initialSiteConfig.imagesEnabled
@@ -899,22 +966,25 @@ class NetraWebViewPool(
         }
 
         val cookieManager = CookieManager.getInstance()
+        val isActiveOrUnset = activeTabId == null || activeTabId == tabId
         if (initialTab.isIncognito) {
-            cookieManager.setAcceptCookie(false)
             cookieManager.setAcceptThirdPartyCookies(webView, false)
+            if (isActiveOrUnset) {
+                cookieManager.setAcceptCookie(false)
+            }
         } else {
             when (initialSiteConfig.cookiePolicy) {
                 SiteCookiePolicy.ALLOW_ALL -> {
-                    cookieManager.setAcceptCookie(true)
                     cookieManager.setAcceptThirdPartyCookies(webView, true)
+                    if (isActiveOrUnset) cookieManager.setAcceptCookie(true)
                 }
                 SiteCookiePolicy.BLOCK_THIRD_PARTY -> {
-                    cookieManager.setAcceptCookie(true)
                     cookieManager.setAcceptThirdPartyCookies(webView, false)
+                    if (isActiveOrUnset) cookieManager.setAcceptCookie(true)
                 }
                 SiteCookiePolicy.BLOCK_ALL -> {
-                    cookieManager.setAcceptCookie(false)
                     cookieManager.setAcceptThirdPartyCookies(webView, false)
+                    if (isActiveOrUnset) cookieManager.setAcceptCookie(false)
                 }
             }
         }
@@ -1090,6 +1160,9 @@ class NetraWebViewPool(
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val reqUrl = request?.url?.toString() ?: return null
+                if (request.isForMainFrame) {
+                    return super.shouldInterceptRequest(view, request)
+                }
                 val liveTab = tabStates[tabId] ?: initialTab
 
                 val perSiteAdBlock = siteConfigProvider(BrowserUrlUtils.extractDomain(liveTab.url)).isAdBlockEnabled
@@ -1119,7 +1192,8 @@ class NetraWebViewPool(
                 }
                 if (target.startsWith("http://") || target.startsWith("https://")) {
                     val liveTab = tabStates[tabId] ?: initialTab
-                    if (liveTab.isDesktopMode && request.isForMainFrame) {
+                    val isGetRequest = request.method.isNullOrBlank() || request.method.equals("GET", ignoreCase = true)
+                    if (liveTab.isDesktopMode && request.isForMainFrame && isGetRequest) {
                         val desktopUrl = BrowserUrlUtils.toDesktopUrl(target)
                         if (desktopUrl != target && view != null) {
                             val reqReferer = request.requestHeaders?.entries
@@ -1139,6 +1213,9 @@ class NetraWebViewPool(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                cancelPendingPreviews(tabId)
+                lastProgressInjectTier[tabId] = 0
+                lastResourceInjectMs[tabId] = 0L
                 val mappedUrl = mapDisplayUrl(url ?: "")
                 val liveTab = tabStates[tabId] ?: initialTab
                 val updatedTab = liveTab.copy(url = mappedUrl)
@@ -1169,11 +1246,13 @@ class NetraWebViewPool(
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                try {
-                    CookieManager.getInstance().flush()
-                } catch (_: Exception) {
-                }
                 val liveTab = tabStates[tabId] ?: initialTab
+                if (!liveTab.isIncognito) {
+                    try {
+                        CookieManager.getInstance().flush()
+                    } catch (_: Exception) {
+                    }
+                }
                 val mappedUrl = mapDisplayUrl(url ?: "")
                 val cert = view?.certificate
                 val isInternalPage = mappedUrl.startsWith("netra://")
@@ -1203,15 +1282,21 @@ class NetraWebViewPool(
                     onPageFinishedForDevTools(tabId)
                 }
                 if (!isInternalPage && mappedUrl.isNotBlank()) {
+                    cancelPendingPreviews(tabId)
                     TabPreviewCache.captureWebView(context, tabId, mappedUrl, view, liveTab.isIncognito)
-                    mainHandler.postDelayed({
+                    val firstCapture = Runnable {
+                        val liveWv = webViews[tabId] ?: return@Runnable
                         val currentTab = tabStates[tabId] ?: liveTab
-                        TabPreviewCache.captureWebView(context, tabId, currentTab.url.ifBlank { mappedUrl }, view, currentTab.isIncognito)
-                    }, 450L)
-                    mainHandler.postDelayed({
+                        TabPreviewCache.captureWebView(context, tabId, currentTab.url.ifBlank { mappedUrl }, liveWv, currentTab.isIncognito)
+                    }
+                    val secondCapture = Runnable {
+                        val liveWv = webViews[tabId] ?: return@Runnable
                         val currentTab = tabStates[tabId] ?: liveTab
-                        TabPreviewCache.captureWebView(context, tabId, currentTab.url.ifBlank { mappedUrl }, view, currentTab.isIncognito)
-                    }, 1400L)
+                        TabPreviewCache.captureWebView(context, tabId, currentTab.url.ifBlank { mappedUrl }, liveWv, currentTab.isIncognito)
+                    }
+                    pendingPreviewRunnables[tabId] = listOf(firstCapture, secondCapture)
+                    mainHandler.postDelayed(firstCapture, 450L)
+                    mainHandler.postDelayed(secondCapture, 1400L)
                 }
 
                 if (!liveTab.isIncognito && !isInternalPage && mappedUrl.isNotBlank()) {
@@ -1222,7 +1307,12 @@ class NetraWebViewPool(
             override fun onLoadResource(view: WebView?, url: String?) {
                 super.onLoadResource(view, url)
                 if (url != null && (url.contains(".mp4") || url.contains("video") || url.contains("embed"))) {
-                    injectScripts(view, tabId)
+                    val now = System.currentTimeMillis()
+                    val lastMs = lastResourceInjectMs[tabId] ?: 0L
+                    if (now - lastMs > 1500L) {
+                        lastResourceInjectMs[tabId] = now
+                        injectScripts(view, tabId)
+                    }
                 }
             }
 
@@ -1249,8 +1339,9 @@ class NetraWebViewPool(
         webView.webChromeClient = object : WebChromeClient() {
             override fun onReceivedIcon(view: WebView?, icon: android.graphics.Bitmap?) {
                 super.onReceivedIcon(view, icon)
+                val liveTab = tabStates[tabId]
                 val currentUrl = view?.url
-                if (!currentUrl.isNullOrBlank()) {
+                if (liveTab?.isIncognito != true && !currentUrl.isNullOrBlank()) {
                     ShortcutIconCache.saveVisitedWebsiteIcon(context, currentUrl, icon)
                 }
             }
@@ -1268,7 +1359,12 @@ class NetraWebViewPool(
                     null,
                     null
                 )
-                if (newProgress >= 30) {
+                val prevTier = lastProgressInjectTier[tabId] ?: 0
+                if (newProgress >= 30 && prevTier < 1) {
+                    lastProgressInjectTier[tabId] = 1
+                    injectScripts(view, tabId)
+                } else if (newProgress >= 70 && prevTier < 2) {
+                    lastProgressInjectTier[tabId] = 2
                     injectScripts(view, tabId)
                 }
                 if (newProgress >= 75) {
@@ -1339,6 +1435,7 @@ class NetraWebViewPool(
                 val targetWebView = view ?: return false
 
                 var forwarded = false
+                var cleanupRunnable: Runnable? = null
                 fun handlePopupNavigation(
                     tempView: WebView?,
                     destUrl: String?,
@@ -1349,6 +1446,8 @@ class NetraWebViewPool(
                         return
                     }
                     forwarded = true
+                    cleanupRunnable?.let { mainHandler.removeCallbacks(it) }
+                    cleanupRunnable = null
                     if (destUrl.startsWith("http://", ignoreCase = true) ||
                         destUrl.startsWith("https://", ignoreCase = true)
                     ) {
@@ -1432,6 +1531,18 @@ class NetraWebViewPool(
                         }
                     }
                 }
+                val timeout = Runnable {
+                    if (!forwarded) {
+                        forwarded = true
+                        try {
+                            tempWebView.stopLoading()
+                            tempWebView.destroy()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                cleanupRunnable = timeout
+                mainHandler.postDelayed(timeout, 10_000L)
                 transport.webView = tempWebView
                 resultMsg.sendToTarget()
                 return true

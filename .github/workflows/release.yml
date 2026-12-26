@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   release-apk:
-    name: Build Signed Release APK (v7.0.0)
+    name: Build, Test & Publish Signed Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -23,54 +23,159 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify or Build Signed Release APK (v7.0.0)
+      - name: Read Version Metadata
+        id: version
+        run: |
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
+          VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "Failed to parse versionName/versionCode from app/build.gradle.kts"
+            exit 1
+          fi
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_dir=releases/v$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=Netra-v$VERSION_NAME-release.apk" >> "$GITHUB_OUTPUT"
+          echo "Parsed version: $VERSION_NAME (code $VERSION_CODE)"
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Prepare Release Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload-key.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/upload-key.jks" >> "$GITHUB_ENV"
+            echo "Using signing keystore from KEYSTORE_BASE64 secret."
+          elif [ -f "$GITHUB_WORKSPACE/my-upload-key.jks" ]; then
+            echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "Using fallback signing keystore from repository."
+          else
+            echo "No release signing keystore found!"
+            exit 1
+          fi
+
+      - name: Run Unit Tests & Build R8-Optimized Signed Release APK
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         run: |
-          mkdir -p releases/v7.0.0
-          if [ ! -f "releases/v7.0.0/Netra-v7.0.0-release.apk" ]; then
-            ./gradlew :app:assembleRelease || gradle :app:assembleRelease
-            cp app/build/outputs/apk/release/app-release.apk releases/v7.0.0/Netra-v7.0.0-release.apk
-          fi
-          sha256sum releases/v7.0.0/Netra-v7.0.0-release.apk > releases/v7.0.0/Netra-v7.0.0-release.apk.sha256
+          gradle :app:testDebugUnitTest :app:assembleRelease
+          APK_DIR="${{ steps.version.outputs.apk_dir }}"
+          APK_NAME="${{ steps.version.outputs.apk_name }}"
+          mkdir -p "$APK_DIR"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_DIR/$APK_NAME"
+          sha256sum "$APK_DIR/$APK_NAME" > "$APK_DIR/$APK_NAME.sha256"
 
-      - name: Match Release Title & Heading Format
+      - name: Verify APK Signature (v2/v3) & Generate Release Notes
         id: release_meta
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          DEFAULT_TITLE="Netra v7.0.0 — Advanced Settings Pop-Out, Password Manager & Localized Android Info"
-          echo "title=$DEFAULT_TITLE" >> "$GITHUB_OUTPUT"
+          VERSION_NAME="${{ steps.version.outputs.name }}"
+          VERSION_CODE="${{ steps.version.outputs.code }}"
+          APK_DIR="${{ steps.version.outputs.apk_dir }}"
+          APK_NAME="${{ steps.version.outputs.apk_name }}"
+          APK_PATH="$APK_DIR/$APK_NAME"
 
-      - name: Create & Push Git Tag v7.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a v7.0.0 -m "${{ steps.release_meta.outputs.title }}" -f
-          git push origin refs/tags/v7.0.0 --force
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner not found in ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          VERIFY_OUT=$("$APKSIGNER" verify --print-certs --verbose "$APK_PATH")
+          echo "$VERIFY_OUT"
+          CERT_SHA256=$(echo "$VERIFY_OUT" | grep -oP 'certificate SHA-256 digest:\s*\K[0-9a-fA-F]+' | head -n 1 | tr '[:upper:]' '[:lower:]')
+          APK_BYTES=$(stat -c%s "$APK_PATH")
+          APK_SIZE_FMT=$(printf "%'d" "$APK_BYTES" 2>/dev/null || echo "$APK_BYTES")
+          APK_SIZE_KB=$(awk "BEGIN { printf \"%.1f\", $APK_BYTES / 1024 }")
+          APK_SIZE_MIB=$(awk "BEGIN { printf \"%.2f\", $APK_BYTES / 1048576 }")
+          APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+
+          NOTES_SRC="$APK_DIR/RELEASE_NOTES.md"
+          if [ -f "$NOTES_SRC" ]; then
+            RAW_HEADING=$(grep -m 1 '^# ' "$NOTES_SRC" || true)
+            TITLE=$(echo "$RAW_HEADING" | sed -E 's/^# +//; s/^[^A-Za-z0-9]+//; s/`//g')
+            if [ -z "$TITLE" ]; then
+              TITLE="Netra v$VERSION_NAME"
+            fi
+            sed -e "s|__APK_SIZE__|$APK_SIZE_FMT|g" \
+                -e "s|__APK_SIZE_KB__|$APK_SIZE_KB|g" \
+                -e "s|__APK_SIZE_MIB__|$APK_SIZE_MIB|g" \
+                -e "s|__APK_SHA256__|$APK_SHA256|g" \
+                -e "s|__CERT_SHA256__|${CERT_SHA256:-unknown}|g" \
+                "$NOTES_SRC" > /tmp/release_body.md
+          else
+            TITLE="Netra v$VERSION_NAME"
+            cat > /tmp/release_body.md <<EOF
+          # Netra \`v$VERSION_NAME\`
+
+          **Application ID:** \`com.suryatech.browser.netra\`
+          **Version:** \`$VERSION_NAME\` (\`versionCode = $VERSION_CODE\`)
+
+          ## 📦 Signed Release APK Details
+
+          | Property | Value |
+          | :--- | :--- |
+          | **APK Asset** | \`$APK_NAME\` |
+          | **SHA-256 Checksum File** | \`$APK_NAME.sha256\` |
+          | **Exact File Size** | \`$APK_SIZE_FMT bytes\` (**$APK_SIZE_KB KB** / \`~$APK_SIZE_MIB MiB\`) |
+          | **APK SHA-256 Digest** | \`$APK_SHA256\` |
+          | **Signing Cert SHA-256** | \`${CERT_SHA256:-unknown}\` |
+          | **Build Optimization** | R8 Full Mode (\`isMinifyEnabled = true\`, \`isShrinkResources = true\`, \`isCrunchPngs = true\`) |
+          EOF
+          fi
+
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+          echo "apk_bytes=$APK_BYTES" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${CERT_SHA256:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "Release title: $TITLE"
+          echo "APK size: $APK_SIZE_FMT bytes ($APK_SIZE_KB KB / ~$APK_SIZE_MIB MiB)"
+          echo "APK SHA-256: $APK_SHA256"
+          echo "Cert SHA-256: ${CERT_SHA256:-unknown}"
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Netra-v7.0.0-release-apk
+          name: Netra-${{ steps.version.outputs.tag }}-release-apk
+          retention-days: 90
           path: |
-            releases/v7.0.0/Netra-v7.0.0-release.apk
-            releases/v7.0.0/Netra-v7.0.0-release.apk.sha256
+            ${{ steps.version.outputs.apk_dir }}/${{ steps.version.outputs.apk_name }}
+            ${{ steps.version.outputs.apk_dir }}/${{ steps.version.outputs.apk_name }}.sha256
+
+      - name: Create & Push Git Tag
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "${{ steps.release_meta.outputs.title }}" -f
+          git push origin "refs/tags/$TAG" --force
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v7.0.0
+          tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.release_meta.outputs.title }}
-          body_path: releases/v7.0.0/RELEASE_NOTES.md
+          body_path: /tmp/release_body.md
           draft: false
           prerelease: false
           make_latest: true
           files: |
-            releases/v7.0.0/Netra-v7.0.0-release.apk
-            releases/v7.0.0/Netra-v7.0.0-release.apk.sha256
+            ${{ steps.version.outputs.apk_dir }}/${{ steps.version.outputs.apk_name }}
+            ${{ steps.version.outputs.apk_dir }}/${{ steps.version.outputs.apk_name }}.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

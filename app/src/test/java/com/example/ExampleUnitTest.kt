@@ -57,4 +57,18 @@ class ExampleUnitTest {
     assertEquals("सामान्य टैब", com.example.ui.i18n.HindiNetraStrings.defaultTabsButton)
     assertEquals("प्राइवेट टैब", com.example.ui.i18n.HindiNetraStrings.privateTabsButton)
   }
+
+  @Test
+  fun testCompactBytesAndBoundedReaders() {
+    assertEquals("0 B", com.example.browser.BrowserUrlUtils.formatCompactBytes(0L))
+    assertEquals("500 KB", com.example.browser.BrowserUrlUtils.formatCompactBytes(500 * 1024L))
+    assertEquals("1.5 MB", com.example.browser.BrowserUrlUtils.formatCompactBytes((1.5 * 1024 * 1024L).toLong()))
+    assertEquals("2.00 GB", com.example.browser.BrowserUrlUtils.formatCompactBytes(2L * 1024 * 1024 * 1024))
+
+    val smallBytes = "hello".toByteArray()
+    assertArrayEquals(smallBytes, com.example.browser.BrowserUrlUtils.readBytesBounded(smallBytes.inputStream(), 10))
+    assertNull(com.example.browser.BrowserUrlUtils.readBytesBounded("0123456789ABCDEF".toByteArray().inputStream(), 8))
+
+    assertEquals("abcde", com.example.browser.BrowserUrlUtils.readTextBounded("abcdefghi".byteInputStream(), 5))
+  }
 }

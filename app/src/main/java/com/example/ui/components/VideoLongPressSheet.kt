@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -151,15 +152,45 @@ fun VideoLongPressBottomSheet(
                     var posterBitmap by remember(videoInfo.posterUrl) { mutableStateOf<ImageBitmap?>(null) }
                     LaunchedEffect(videoInfo.posterUrl) {
                         posterBitmap = withContext(Dispatchers.IO) {
-                            try {
-                                val conn = (URL(videoInfo.posterUrl).openConnection() as HttpURLConnection).apply {
-                                    connectTimeout = 5000
-                                    readTimeout = 5000
+                            val poster = videoInfo.posterUrl.trim()
+                            if (poster.startsWith("data:image/", ignoreCase = true)) {
+                                try {
+                                    val commaIdx = poster.indexOf(',')
+                                    if (commaIdx > 0 && poster.substring(0, commaIdx).contains(";base64", ignoreCase = true)) {
+                                        val b64 = poster.substring(commaIdx + 1)
+                                        val decoded = Base64.decode(b64, Base64.DEFAULT)
+                                        if (decoded.isNotEmpty() && decoded.size <= 5 * 1024 * 1024) {
+                                            BitmapFactory.decodeByteArray(decoded, 0, decoded.size)?.asImageBitmap()
+                                        } else null
+                                    } else null
+                                } catch (_: Exception) {
+                                    null
                                 }
-                                conn.inputStream.use { stream ->
-                                    BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                            } else if (poster.startsWith("http://", ignoreCase = true) || poster.startsWith("https://", ignoreCase = true)) {
+                                var conn: HttpURLConnection? = null
+                                try {
+                                    conn = (URL(poster).openConnection() as HttpURLConnection).apply {
+                                        connectTimeout = 5000
+                                        readTimeout = 5000
+                                        instanceFollowRedirects = true
+                                    }
+                                    if (conn.responseCode in 200..299) {
+                                        val bytes = conn.inputStream.use {
+                                            BrowserUrlUtils.readBytesBounded(it, 5 * 1024 * 1024)
+                                        }
+                                        if (bytes != null && bytes.isNotEmpty()) {
+                                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                        } else null
+                                    } else null
+                                } catch (_: Exception) {
+                                    null
+                                } finally {
+                                    try {
+                                        conn?.disconnect()
+                                    } catch (_: Exception) {
+                                    }
                                 }
-                            } catch (_: Exception) {
+                            } else {
                                 null
                             }
                         }

@@ -170,8 +170,10 @@ object ShortcutIconCache {
                 )
             }
             if (connection.responseCode !in 200..299) return null
-            val bytes = connection.inputStream.use { it.readBytes() }
-            if (bytes.isEmpty() || bytes.size > 768 * 1024) return null
+            val bytes = connection.inputStream.use {
+                BrowserUrlUtils.readBytesBounded(it, 768 * 1024)
+            } ?: return null
+            if (bytes.isEmpty()) return null
 
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888

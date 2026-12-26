@@ -15,6 +15,23 @@ data class AdFilterRuleItem(
 
 object AdBlocker {
 
+    @Volatile
+    private var customRules: List<String> = emptyList()
+
+    fun setCustomRules(rules: List<String>) {
+        customRules = rules.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    fun getCustomRules(): List<String> = customRules
+
+    fun getCustomCosmeticSelectors(): List<String> = customRules.mapNotNull { raw ->
+        when {
+            raw.startsWith("##") -> raw.removePrefix("##").trim().takeIf { it.isNotEmpty() }
+            raw.startsWith(".") || raw.startsWith("#") || raw.startsWith("[") -> raw
+            else -> null
+        }
+    }
+
     private fun hostMap(raw: String): Map<String, Pair<String, String>> =
         linkedMapOf<String, Pair<String, String>>().apply {
             for (line in raw.lines()) {
@@ -240,7 +257,7 @@ static.ads-twitter.com|X / Twitter Universal Tag
 
     val PRO_PATH_PATTERNS: List<Pair<String, Pair<String, String>>> = pathList(
         """
-facebook.com/tr|Meta Tracking Pixel|||facebook.com/tr*
+facebook.com/tr|Meta Tracking Pixel|facebook.com/tr*
 /pagead2/|Google PageAd2 Script|*/pagead2/*
 /banner_ad|Banner Ad Asset|*/banner_ad*
 /bannerad|BannerAd Asset|*/bannerad*
@@ -592,6 +609,32 @@ ytd-rich-item-renderer:has(ytd-display-ad-renderer)
             }
         }
 
+        if (customRules.isNotEmpty()) {
+            for (rawRule in customRules) {
+                val r = rawRule.trim()
+                if (r.isEmpty() || r.startsWith("##") || r.startsWith(".") || r.startsWith("#") || r.startsWith("[")) {
+                    continue
+                }
+                val lowerRule = r.lowercase(Locale.US)
+                val matched = when {
+                    lowerRule.startsWith("||") -> {
+                        val domain = lowerRule.removePrefix("||").substringBefore("^").substringBefore("/")
+                        domain.isNotBlank() && (host == domain || host.endsWith(".$domain"))
+                    }
+                    !lowerRule.contains("/") && lowerRule.contains(".") && !lowerRule.contains("*") -> {
+                        host == lowerRule || host.endsWith(".$lowerRule")
+                    }
+                    else -> {
+                        val needle = lowerRule.replace("*", "")
+                        needle.isNotBlank() && lowerUrl.contains(needle)
+                    }
+                }
+                if (matched) {
+                    return hit(tabId, url, host, pageDomain, "Custom Ad Rule" to r, mode)
+                }
+            }
+        }
+
         return null
     }
 
@@ -611,6 +654,7 @@ ytd-rich-item-renderer:has(ytd-display-ad-renderer)
     // =========================================================================
 
     fun buildCosmeticAdShieldJs(mode: AdBlockMode): String {
+        val customCosmetic = getCustomCosmeticSelectors()
         val selectors = buildList {
             addAll(MINIMAL_DOM_SELECTORS)
             if (mode == AdBlockMode.PRO || mode == AdBlockMode.MAX) {
@@ -619,14 +663,30 @@ ytd-rich-item-renderer:has(ytd-display-ad-renderer)
             if (mode == AdBlockMode.MAX) {
                 addAll(MAX_YOUTUBE_DOM_SELECTORS)
             }
+            addAll(customCosmetic)
         }.distinct()
+
+        val standardSelectors = selectors.filterNot { it.contains(":has(") }
+        val hasSelectors = selectors.filter { it.contains(":has(") }
+        val cssHideBody = " { display: none !important; height: 0px !important; min-height: 0px !important; pointer-events: none !important; }"
+        val cssRulesText = buildString {
+            if (standardSelectors.isNotEmpty()) {
+                append(standardSelectors.joinToString(", "))
+                append(cssHideBody)
+            }
+            for (hasSel in hasSelectors) {
+                append('\n')
+                append(hasSel)
+                append(cssHideBody)
+            }
+        }.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
 
         val jsSelectorArray = selectors.joinToString(",") { sel ->
             "'" + sel.replace("\\", "\\\\").replace("'", "\\'") + "'"
         }
 
         val isMaxMode = mode == AdBlockMode.MAX
-        val modeName = mode.name
+        val modeKey = if (customCosmetic.isEmpty()) mode.name else "${mode.name}:${customCosmetic.hashCode()}"
 
         return """
             (function() {
@@ -635,14 +695,15 @@ ytd-rich-item-renderer:has(ytd-display-ad-renderer)
               if ((currentHost.indexOf('google.') !== -1 && currentHost.indexOf('youtube.') === -1) || currentHost.indexOf('recaptcha') !== -1) {
                 return;
               }
-              if (window.__netraAdShieldMode === '$modeName') return;
-              window.__netraAdShieldMode = '$modeName';
+              if (window.__netraAdShieldMode === '$modeKey') return;
+              window.__netraAdShieldMode = '$modeKey';
               var reportedSelectors = window.__netraReportedDomSelectors || {};
               window.__netraReportedDomSelectors = reportedSelectors;
 
               var adSelectors = [$jsSelectorArray];
 
               // Inject persistent CSS stylesheet for instant zero-flicker hiding
+              // Keep :has() selectors in separate CSS rules so older WebViews do not drop the entire stylesheet
               try {
                 var styleId = '__netra_adshield_css__';
                 var existingStyle = document.getElementById(styleId);
@@ -652,7 +713,7 @@ ytd-rich-item-renderer:has(ytd-display-ad-renderer)
                   document.head.appendChild(existingStyle);
                 }
                 if (existingStyle) {
-                  existingStyle.textContent = adSelectors.join(', ') + ' { display: none !important; height: 0px !important; min-height: 0px !important; pointer-events: none !important; }';
+                  existingStyle.textContent = '$cssRulesText';
                 }
               } catch (e) {}
 
@@ -875,6 +936,45 @@ object BrowserUrlUtils {
             kb >= 1.0 -> String.format(Locale.US, "%.1f KB", kb)
             else -> "$bytes B"
         }
+    }
+
+    fun formatCompactBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val kb = bytes / 1024.0
+        val mb = kb / 1024.0
+        val gb = mb / 1024.0
+        return when {
+            gb >= 1.0 -> String.format(Locale.US, "%.2f GB", gb)
+            mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
+            else -> String.format(Locale.US, "%.0f KB", kb)
+        }
+    }
+
+    fun readBytesBounded(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    fun readTextBounded(input: java.io.InputStream, maxChars: Int): String {
+        val reader = input.bufferedReader(Charsets.UTF_8)
+        val sb = StringBuilder()
+        val buf = CharArray(4096)
+        while (sb.length < maxChars) {
+            val toRead = minOf(buf.size, maxChars - sb.length)
+            val read = reader.read(buf, 0, toRead)
+            if (read == -1) break
+            sb.append(buf, 0, read)
+        }
+        return sb.toString()
     }
 
     fun formatDuration(seconds: Int): String {

@@ -86,6 +86,7 @@ import androidx.compose.ui.zIndex
 import com.example.R
 import com.example.browser.AdBlocker
 import com.example.browser.AdFilterRuleItem
+import com.example.browser.BrowserUrlUtils
 import com.example.browser.rememberShortcutIcon
 import com.example.browser.rememberTabPreview
 import com.example.data.AdBlockMode
@@ -1071,6 +1072,7 @@ fun TabsSwitcherSheet(
             }
 
             if (isGroupPopupOpen && activeOpenGroup != null) {
+                BackHandler(enabled = true) { onOpenTabGroupPopup(null) }
                 var isEditingGroupName by remember(activeOpenGroup.id) { mutableStateOf(false) }
                 var draftGroupName by remember(activeOpenGroup.id, activeOpenGroup.name) {
                     mutableStateOf(activeOpenGroup.name)
@@ -1325,7 +1327,8 @@ fun DownloadsManagerSheet(
     onResumeDownload: (DownloadItemEntity) -> Unit,
     onOpenFile: (DownloadItemEntity) -> Unit,
     onDeleteDownload: (DownloadItemEntity) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onOpenFolder: (() -> Unit)? = null
 ) {
     val strings = LocalNetraStrings.current
     val palette = rememberSheetPalette()
@@ -1413,8 +1416,12 @@ fun DownloadsManagerSheet(
 
                 Surface(
                     onClick = {
-                        val firstCompleted = successDownloads.firstOrNull() ?: downloads.firstOrNull()
-                        if (firstCompleted != null) onOpenFile(firstCompleted)
+                        if (onOpenFolder != null) {
+                            onOpenFolder()
+                        } else {
+                            val firstCompleted = successDownloads.firstOrNull() ?: downloads.firstOrNull()
+                            if (firstCompleted != null) onOpenFile(firstCompleted)
+                        }
                     },
                     shape = RoundedCornerShape(14.dp),
                     color = palette.cardBg,
@@ -1571,12 +1578,12 @@ private fun DownloadItemCard(
                         )
                         val statusText = when (statusEnum) {
                             DownloadStatus.RUNNING -> if (item.totalBytes > 0) {
-                                "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}"
+                                "${BrowserUrlUtils.formatCompactBytes(item.downloadedBytes)} / ${BrowserUrlUtils.formatCompactBytes(item.totalBytes)}"
                             } else {
-                                "${formatBytes(item.downloadedBytes)} / ${strings.unknownSize}"
+                                "${BrowserUrlUtils.formatCompactBytes(item.downloadedBytes)} / ${strings.unknownSize}"
                             }
-                            DownloadStatus.PAUSED -> "${strings.downloadStatusPaused} • ${formatBytes(item.downloadedBytes)}"
-                            DownloadStatus.COMPLETED -> "${strings.downloadStatusCompleted} • ${formatBytes(item.downloadedBytes)}"
+                            DownloadStatus.PAUSED -> "${strings.downloadStatusPaused} • ${BrowserUrlUtils.formatCompactBytes(item.downloadedBytes)}"
+                            DownloadStatus.COMPLETED -> "${strings.downloadStatusCompleted} • ${BrowserUrlUtils.formatCompactBytes(item.downloadedBytes)}"
                             DownloadStatus.FAILED -> strings.downloadStatusFailed
                             DownloadStatus.PENDING -> strings.downloadStatusStarting
                         }
@@ -1887,6 +1894,7 @@ fun BookmarksSheet(
     onDeleteBookmark: (Long) -> Unit,
     onDismiss: () -> Unit,
     onAddBookmark: ((String, String) -> Unit)? = null,
+    onUpdateBookmark: ((Long, String, String) -> Unit)? = null,
     onOpenAllBookmarks: ((List<String>) -> Unit)? = null
 ) {
     val strings = LocalNetraStrings.current
@@ -1895,6 +1903,9 @@ fun BookmarksSheet(
     var showAddDialog by remember { mutableStateOf(false) }
     var newTitle by remember { mutableStateOf("") }
     var newUrl by remember { mutableStateOf("https://") }
+    var editingBookmark by remember { mutableStateOf<BookmarkEntity?>(null) }
+    var editTitle by remember { mutableStateOf("") }
+    var editUrl by remember { mutableStateOf("") }
 
     NetraBottomSheet(
         onDismissRequest = onDismiss,
@@ -1965,7 +1976,15 @@ fun BookmarksSheet(
                             bookmark.url.removePrefix("https://").removePrefix("http://").removePrefix("www.")
                         }
                         Surface(
-                            onClick = { onOpenUrl(bookmark.url) },
+                            onClick = {
+                                if (isEditingMode && onUpdateBookmark != null) {
+                                    editingBookmark = bookmark
+                                    editTitle = bookmark.title
+                                    editUrl = bookmark.url
+                                } else {
+                                    onOpenUrl(bookmark.url)
+                                }
+                            },
                             shape = RoundedCornerShape(20.dp),
                             color = palette.cardBg,
                             border = BorderStroke(1.dp, palette.cardBorder),
@@ -1997,6 +2016,20 @@ fun BookmarksSheet(
                                         overflow = TextOverflow.Ellipsis,
                                         color = palette.textSecondary
                                     )
+                                }
+                                if (isEditingMode && onUpdateBookmark != null) {
+                                    IconButton(
+                                        onClick = {
+                                            editingBookmark = bookmark
+                                            editTitle = bookmark.title
+                                            editUrl = bookmark.url
+                                        },
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .testTag("edit_bookmark_${bookmark.id}")
+                                    ) {
+                                        Icon(NetraIcons.Edit, strings.editAction, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
+                                    }
                                 }
                                 IconButton(
                                     onClick = { onDeleteBookmark(bookmark.id) },
@@ -2091,6 +2124,8 @@ fun BookmarksSheet(
                         if (cleanTarget.isNotEmpty()) {
                             if (onAddBookmark != null) onAddBookmark(newTitle.ifBlank { cleanTarget }, cleanTarget)
                             else onOpenUrl(cleanTarget)
+                            newTitle = ""
+                            newUrl = "https://"
                             showAddDialog = false
                         }
                     }
@@ -2098,6 +2133,34 @@ fun BookmarksSheet(
             },
             dismissButton = {
                 TextButton(onClick = { showAddDialog = false }) { Text(strings.cancelButton) }
+            }
+        )
+    }
+
+    val targetEdit = editingBookmark
+    if (targetEdit != null && onUpdateBookmark != null) {
+        AlertDialog(
+            onDismissRequest = { editingBookmark = null },
+            title = { Text(strings.editAction, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    NetraEditText(value = editTitle, onValueChange = { editTitle = it }, label = strings.siteTitleLabel, modifier = Modifier.fillMaxWidth())
+                    NetraEditText(value = editUrl, onValueChange = { editUrl = it }, label = strings.websiteUrlLabel, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleanTarget = editUrl.trim()
+                        if (cleanTarget.isNotEmpty()) {
+                            onUpdateBookmark(targetEdit.id, editTitle.ifBlank { cleanTarget }, cleanTarget)
+                            editingBookmark = null
+                        }
+                    }
+                ) { Text(strings.saveButton) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingBookmark = null }) { Text(strings.cancelButton) }
             }
         )
     }
@@ -3988,19 +4051,25 @@ fun BlockedAdsSheet(
     onCopyAdUrl: (String) -> Unit,
     onClearLog: () -> Unit,
     onDismiss: () -> Unit,
-    currentSiteUrl: String = "https://www.google.com"
+    currentSiteUrl: String = "https://www.google.com",
+    isSiteAdBlockEnabled: Boolean = isAdBlockEnabled,
+    customRules: List<String> = emptyList(),
+    onToggleSiteAdBlock: (() -> Unit)? = null,
+    onAddCustomRule: ((String) -> Unit)? = null,
+    onRemoveCustomRule: ((String) -> Unit)? = null
 ) {
     val strings = LocalNetraStrings.current
     val palette = rememberSheetPalette()
 
     var selectedFilter by remember { mutableIntStateOf(0) }
-    var customRulesList by remember { mutableStateOf(listOf<String>()) }
+    var localCustomRules by remember { mutableStateOf(listOf<String>()) }
+    val effectiveCustomRules = if (onAddCustomRule != null) customRules else localCustomRules
     var showAddRuleDialog by remember { mutableStateOf(false) }
     var newCustomRuleInput by remember { mutableStateOf("") }
 
     val (hostCount, pathCount, cosmeticCount) = remember(adBlockMode) { AdBlocker.getRuleCountsForMode(adBlockMode) }
-    val activeRules: List<AdFilterRuleItem> = remember(adBlockMode, customRulesList) {
-        customRulesList.map { AdFilterRuleItem(rule = it, category = "Custom Rule", tier = adBlockMode) } +
+    val activeRules: List<AdFilterRuleItem> = remember(adBlockMode, effectiveCustomRules) {
+        effectiveCustomRules.map { AdFilterRuleItem(rule = it, category = "Custom Rule", tier = adBlockMode) } +
             AdBlocker.getRulesCatalogForMode(adBlockMode)
     }
     val minimalTotal = remember { AdBlocker.getTotalRuleCount(AdBlockMode.MINIMAL) }
@@ -4193,6 +4262,7 @@ fun BlockedAdsSheet(
                         .testTag("active_filter_rules_list")
                 ) {
                     activeRules.forEach { ruleItem ->
+                        val isCustomRule = ruleItem.category == "Custom Rule"
                         Surface(
                             onClick = { onCopyAdUrl(ruleItem.rule) },
                             shape = RoundedCornerShape(14.dp),
@@ -4211,7 +4281,7 @@ fun BlockedAdsSheet(
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Surface(shape = RoundedCornerShape(6.dp), color = palette.activePillBg) {
                                             Text(
-                                                text = ruleItem.tier.shortBadge.uppercase(Locale.US),
+                                                text = if (isCustomRule) "CUSTOM" else ruleItem.tier.shortBadge.uppercase(Locale.US),
                                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 9.sp),
                                                 color = palette.accentPrimary,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -4222,7 +4292,23 @@ fun BlockedAdsSheet(
                                     Spacer(modifier = Modifier.height(3.dp))
                                     Text(ruleItem.rule, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold), color = palette.textPrimary)
                                 }
-                                Icon(NetraIcons.ContentCopy, "Copy Rule", tint = palette.accentPrimary, modifier = Modifier.size(14.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (isCustomRule) {
+                                        IconButton(
+                                            onClick = {
+                                                if (onRemoveCustomRule != null) {
+                                                    onRemoveCustomRule(ruleItem.rule)
+                                                } else {
+                                                    localCustomRules = localCustomRules.filterNot { it == ruleItem.rule }
+                                                }
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(NetraIcons.DeleteOutline, strings.deleteAction, tint = palette.dangerRed, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    Icon(NetraIcons.ContentCopy, "Copy Rule", tint = palette.accentPrimary, modifier = Modifier.size(14.dp))
+                                }
                             }
                         }
                     }
@@ -4299,7 +4385,7 @@ fun BlockedAdsSheet(
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Surface(
-                    onClick = onToggleAdBlock,
+                    onClick = { (onToggleSiteAdBlock ?: onToggleAdBlock)() },
                     shape = RoundedCornerShape(16.dp),
                     color = palette.cardBg,
                     border = BorderStroke(1.dp, palette.cardBorder),
@@ -4309,7 +4395,7 @@ fun BlockedAdsSheet(
                 ) {
                     Box(modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp), contentAlignment = Alignment.Center) {
                         Text(
-                            text = if (isAdBlockEnabled) strings.pauseOnSiteButton else strings.resumeOnSiteButton,
+                            text = if (isSiteAdBlockEnabled) strings.pauseOnSiteButton else strings.resumeOnSiteButton,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             color = palette.textPrimary
                         )
@@ -4355,7 +4441,11 @@ fun BlockedAdsSheet(
                     onClick = {
                         val rule = newCustomRuleInput.trim()
                         if (rule.isNotEmpty()) {
-                            customRulesList = listOf(rule) + customRulesList
+                            if (onAddCustomRule != null) {
+                                onAddCustomRule(rule)
+                            } else {
+                                localCustomRules = (listOf(rule) + localCustomRules).distinct()
+                            }
                             newCustomRuleInput = ""
                             showAddRuleDialog = false
                         }
@@ -4366,17 +4456,5 @@ fun BlockedAdsSheet(
                 TextButton(onClick = { showAddRuleDialog = false }) { Text(strings.cancelButton) }
             }
         )
-    }
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0) return "0 B"
-    val kb = bytes / 1024.0
-    val mb = kb / 1024.0
-    val gb = mb / 1024.0
-    return when {
-        gb >= 1.0 -> String.format(Locale.US, "%.2f GB", gb)
-        mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
-        else -> String.format(Locale.US, "%.0f KB", kb)
     }
 }

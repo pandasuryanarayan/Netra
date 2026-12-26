@@ -2,9 +2,11 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.browser.AdBlocker
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class BrowserPreferences(
@@ -34,6 +36,28 @@ class BrowserRepository(
         const val DEFAULT_SHORTCUTS_SEEDED = "default_shortcuts_seeded"
         const val SITE_CONFIGS_JSON = "site_configs_json"
         const val PASSWORD_MANAGER_ENABLED = "password_manager_enabled"
+        const val CUSTOM_AD_RULES_JSON = "custom_ad_rules_json"
+    }
+
+    private fun readCustomAdRules(): List<String> {
+        val raw = prefs.getString(PrefKeys.CUSTOM_AD_RULES_JSON, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val rule = arr.optString(i, "").trim()
+                    if (rule.isNotEmpty()) add(rule)
+                }
+            }.distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeCustomAdRules(rules: List<String>) {
+        val arr = JSONArray()
+        rules.forEach { arr.put(it) }
+        prefs.edit().putString(PrefKeys.CUSTOM_AD_RULES_JSON, arr.toString()).apply()
     }
 
     private fun normalizeDomainKey(domain: String): String =
@@ -113,6 +137,26 @@ class BrowserRepository(
 
     private val _siteConfigsFlow = MutableStateFlow(readSiteConfigs())
     val siteConfigsFlow: Flow<Map<String, SiteConfigSettings>> = _siteConfigsFlow.asStateFlow()
+
+    private val initialCustomRules = readCustomAdRules().also { AdBlocker.setCustomRules(it) }
+    private val _customAdRulesFlow = MutableStateFlow(initialCustomRules)
+    val customAdRulesFlow: Flow<List<String>> = _customAdRulesFlow.asStateFlow()
+
+    fun addCustomAdRule(rule: String) {
+        val clean = rule.trim()
+        if (clean.isEmpty()) return
+        val next = (listOf(clean) + _customAdRulesFlow.value).distinct()
+        writeCustomAdRules(next)
+        AdBlocker.setCustomRules(next)
+        _customAdRulesFlow.value = next
+    }
+
+    fun removeCustomAdRule(rule: String) {
+        val next = _customAdRulesFlow.value.filterNot { it == rule }
+        writeCustomAdRules(next)
+        AdBlocker.setCustomRules(next)
+        _customAdRulesFlow.value = next
+    }
 
     fun getSiteConfig(domain: String): SiteConfigSettings {
         val key = normalizeDomainKey(domain)
@@ -194,6 +238,10 @@ class BrowserRepository(
 
     suspend fun addBookmark(title: String, url: String, domain: String) {
         dao.insertBookmark(BookmarkEntity(title = title, url = url, domain = domain))
+    }
+
+    suspend fun updateBookmark(id: Long, title: String, url: String, domain: String) {
+        dao.updateBookmark(id, title, url, domain)
     }
 
     suspend fun removeBookmarkById(id: Long) {

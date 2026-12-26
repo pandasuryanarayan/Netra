@@ -1,4 +1,9 @@
 (function () {
+if (window.__netraVideoDetectorInstalled) {
+if (window.__netraVideoRescan) window.__netraVideoRescan();
+return;
+}
+window.__netraVideoDetectorInstalled = true;
 var lastTriggerTimestamp = 0, touchTimer = null, touchStartX = 0, touchStartY = 0, lastTouchX = 0, lastTouchY = 0;
 var TOUCH_HOLD_MS = 420, TOUCH_SLOP_PX = 22;
 var DIRECT_VIDEO_REGEX = /\.(mp4|mov|webm|mkv|m4v|ogv)(\?|#|$)/i;
@@ -570,6 +575,7 @@ var results = [];
 for (var k = 0; k < scored.length; k++) results.push(scored[k].info);
 return JSON.stringify(results);
 };
+window.__netraVideoRescan = function () { scanDoc(document, false); };
 scanDoc(document, false);
 if (!window.__netraMutationObserverStarted && typeof MutationObserver !== 'undefined' && document.documentElement) {
 window.__netraMutationObserverStarted = true;

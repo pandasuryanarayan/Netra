@@ -10,6 +10,7 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.CookieManager
@@ -24,23 +25,16 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLException
-import javax.net.ssl.SSLSocketFactory
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -63,6 +57,16 @@ private enum class HeaderProfile {
     NO_REFERER_NO_RANGE
 }
 
+private class WebViewStreamSession(
+    val fos: FileOutputStream,
+    val item: DownloadItemEntity,
+    val completion: CompletableDeferred<Boolean>
+) {
+    val lock = Any()
+    @Volatile var lastUpdateMs: Long = System.currentTimeMillis()
+    @Volatile var closed: Boolean = false
+}
+
 class NetraDownloadHelper(
     private val context: Context,
     private val repository: BrowserRepository,
@@ -73,11 +77,8 @@ class NetraDownloadHelper(
 
     private val winningProfileCache = ConcurrentHashMap<String, HeaderProfile>()
     private val activeDownloadJobs = ConcurrentHashMap<Long, Job>()
-
-    private val webViewStreamFiles = ConcurrentHashMap<Long, FileOutputStream>()
-    private val webViewStreamItems = ConcurrentHashMap<Long, DownloadItemEntity>()
-    private val webViewStreamLastUpdate = ConcurrentHashMap<Long, Long>()
-    private val webViewStreamCompletion = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
+    private val activeHttpConnections = ConcurrentHashMap<Long, HttpURLConnection>()
+    private val webViewStreamSessions = ConcurrentHashMap<Long, WebViewStreamSession>()
 
     var webViewStreamTrigger: ((downloadId: Long, videoUrl: String) -> Boolean)? = null
 
@@ -101,25 +102,6 @@ class NetraDownloadHelper(
                 null
             }
         }
-
-        private val permissiveSslSocketFactory: SSLSocketFactory? by lazy {
-            try {
-                val trustAllCerts = arrayOf<TrustManager>(
-                    object : X509TrustManager {
-                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-                    }
-                )
-                val sslContext = SSLContext.getInstance("TLS")
-                sslContext.init(null, trustAllCerts, SecureRandom())
-                sslContext.socketFactory
-            } catch (_: Exception) {
-                null
-            }
-        }
-
-        private val permissiveHostnameVerifier = HostnameVerifier { _, _ -> true }
     }
 
     init {
@@ -133,7 +115,6 @@ class NetraDownloadHelper(
         cookies: String?,
         profile: HeaderProfile,
         rangeHeaderValue: String?,
-        usePermissiveSsl: Boolean,
         includeOrigin: Boolean
     ): HttpURLConnection {
         val safeUrl = videoUrl.trim().replace(" ", "%20")
@@ -142,10 +123,6 @@ class NetraDownloadHelper(
             connectTimeout = 15_000
             readTimeout = 35_000
             instanceFollowRedirects = true
-        }
-        if (usePermissiveSsl && conn is HttpsURLConnection) {
-            permissiveSslSocketFactory?.let { conn.sslSocketFactory = it }
-            conn.hostnameVerifier = permissiveHostnameVerifier
         }
 
         val videoOrigin = extractOrigin(videoUrl)
@@ -202,14 +179,15 @@ class NetraDownloadHelper(
         return conn
     }
 
-    private fun <T> executeHttpRequestWithRedirects(
+    private suspend fun <T> executeHttpRequestWithRedirects(
         videoUrl: String,
         pageUrl: String,
         userAgent: String,
         cookies: String?,
         profile: HeaderProfile,
         rangeHeaderValue: String?,
-        block: (HttpURLConnection, String) -> T
+        downloadId: Long? = null,
+        block: suspend (HttpURLConnection, String) -> T
     ): T {
         var currentUrl = videoUrl.trim().replace(" ", "%20")
         var currentCookies = cookies
@@ -219,38 +197,21 @@ class NetraDownloadHelper(
         try {
             var hop = 0
             while (true) {
-                val firstConn = openConfiguredConnection(
+                val conn = openConfiguredConnection(
                     videoUrl = currentUrl,
                     pageUrl = pageUrl,
                     userAgent = userAgent,
                     cookies = currentCookies,
                     profile = profile,
                     rangeHeaderValue = rangeHeaderValue,
-                    usePermissiveSsl = false,
                     includeOrigin = includeOrigin
                 )
-                activeConn = firstConn
-                val conn = try {
-                    firstConn.connect()
-                    firstConn.responseCode
-                    firstConn
-                } catch (_: SSLException) {
-                    firstConn.disconnect()
-                    val fallbackConn = openConfiguredConnection(
-                        videoUrl = currentUrl,
-                        pageUrl = pageUrl,
-                        userAgent = userAgent,
-                        cookies = currentCookies,
-                        profile = profile,
-                        rangeHeaderValue = rangeHeaderValue,
-                        usePermissiveSsl = true,
-                        includeOrigin = includeOrigin
-                    )
-                    activeConn = fallbackConn
-                    fallbackConn.connect()
-                    fallbackConn.responseCode
-                    fallbackConn
+                activeConn = conn
+                if (downloadId != null) {
+                    activeHttpConnections[downloadId] = conn
                 }
+                conn.connect()
+                val code = conn.responseCode
 
                 try {
                     val setCookieHeaders = conn.headerFields?.entries
@@ -267,7 +228,6 @@ class NetraDownloadHelper(
                 } catch (_: Exception) {
                 }
 
-                val code = conn.responseCode
                 val isRedirect = code == HttpURLConnection.HTTP_MOVED_PERM ||
                     code == HttpURLConnection.HTTP_MOVED_TEMP ||
                     code == HttpURLConnection.HTTP_SEE_OTHER ||
@@ -283,6 +243,9 @@ class NetraDownloadHelper(
                         if (curOrigin != null && nxtOrigin != null && curOrigin != nxtOrigin) {
                             includeOrigin = false
                         }
+                        if (downloadId != null) {
+                            activeHttpConnections.remove(downloadId, conn)
+                        }
                         conn.disconnect()
                         activeConn = null
                         currentUrl = nextUrl
@@ -295,6 +258,9 @@ class NetraDownloadHelper(
                 return block(conn, currentUrl)
             }
         } finally {
+            if (downloadId != null && activeConn != null) {
+                activeHttpConnections.remove(downloadId, activeConn)
+            }
             try {
                 activeConn?.disconnect()
             } catch (_: Exception) {
@@ -323,7 +289,19 @@ class NetraDownloadHelper(
             .take(28)
             .ifBlank { "video" }
         val timestamp = SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(Date())
-        return "${sanitizedTitle}_${timestamp}.mp4"
+        val baseCandidate = "${sanitizedTitle}_${timestamp}.mp4"
+        if (!getPublicVideoFile(baseCandidate).exists() && !getWritableVideoFile(baseCandidate).exists()) {
+            return baseCandidate
+        }
+        var suffix = 1
+        while (suffix < 1000) {
+            val candidate = "${sanitizedTitle}_${timestamp}_${suffix}.mp4"
+            if (!getPublicVideoFile(candidate).exists() && !getWritableVideoFile(candidate).exists()) {
+                return candidate
+            }
+            suffix++
+        }
+        return "${sanitizedTitle}_${timestamp}_${System.nanoTime() and 0xFFFF}.mp4"
     }
 
     private fun getPublicVideoFile(fileName: String): File {
@@ -576,6 +554,17 @@ class NetraDownloadHelper(
     fun pauseDownload(item: DownloadItemEntity) {
         scope.launch(Dispatchers.IO) {
             activeDownloadJobs.remove(item.id)?.cancel()
+            activeHttpConnections.remove(item.id)?.let { conn ->
+                try {
+                    conn.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+            cleanupWebViewStream(item.id)
+            try {
+                notificationManager.cancel(9000 + item.id.toInt())
+            } catch (_: Exception) {
+            }
             if (item.systemDownloadId > 0L) {
                 try {
                     val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -583,11 +572,12 @@ class NetraDownloadHelper(
                 } catch (_: Exception) {
                 }
             }
+            val writableFile = getWritableVideoFile(item.fileName)
             val targetFile = File(item.filePath)
-            val savedBytes = if (targetFile.exists() && targetFile.length() > 0L) {
-                targetFile.length()
-            } else {
-                item.downloadedBytes
+            val savedBytes = when {
+                writableFile.exists() && writableFile.length() > 0L -> writableFile.length()
+                targetFile.exists() && targetFile.length() > 0L -> targetFile.length()
+                else -> item.downloadedBytes
             }
             repository.updateDownload(
                 item.copy(
@@ -756,8 +746,9 @@ class NetraDownloadHelper(
             var lastProgressChangeMs = startTimeMs
             var lastDownloadedBytes = 0L
 
+            val callerContext = currentCoroutineContext()
             var finalAttemptSuccess = false
-            while (scope.isActive) {
+            while (callerContext.isActive && scope.isActive) {
                 delay(350L)
                 val cursor: Cursor = dm.query(query) ?: break
                 var shouldBreak = false
@@ -787,6 +778,10 @@ class NetraDownloadHelper(
 
                     when (status) {
                         DownloadManager.STATUS_SUCCESSFUL -> {
+                            if (!callerContext.isActive) {
+                                shouldBreak = true
+                                return@use
+                            }
                             val localUriStr = if (localUriIdx >= 0) c.getString(localUriIdx) else null
                             var resolvedPath = resolveDownloadedFilePath(localUriStr, targetFilePath, item.fileName)
                             if (usedPrivateDest) {
@@ -839,6 +834,10 @@ class NetraDownloadHelper(
                         DownloadManager.STATUS_PENDING,
                         DownloadManager.STATUS_PAUSED,
                         DownloadManager.STATUS_RUNNING -> {
+                            if (!callerContext.isActive) {
+                                shouldBreak = true
+                                return@use
+                            }
                             currentItem = currentItem.copy(
                                 status = DownloadStatus.RUNNING.name,
                                 downloadedBytes = downloaded,
@@ -872,7 +871,21 @@ class NetraDownloadHelper(
                     break
                 }
             }
+            if (!callerContext.isActive && sysId > 0L && !finalAttemptSuccess) {
+                try {
+                    dm.remove(sysId)
+                } catch (_: Exception) {
+                }
+            }
             finalAttemptSuccess
+        } catch (ce: CancellationException) {
+            if (sysId > 0L) {
+                try {
+                    dm.remove(sysId)
+                } catch (_: Exception) {
+                }
+            }
+            throw ce
         } catch (_: Exception) {
             if (sysId > 0L) {
                 try {
@@ -883,7 +896,7 @@ class NetraDownloadHelper(
             false
         }
 
-        if (!result && retryWithPrivateDest && !forcePrivateDest && scope.isActive) {
+        if (!result && retryWithPrivateDest && !forcePrivateDest && currentCoroutineContext().isActive && scope.isActive) {
             return runSystemDownloadManagerAttempt(
                 item = item,
                 refererHeader = refererHeader,
@@ -916,6 +929,7 @@ class NetraDownloadHelper(
     }
 
     private suspend fun runHttpStreamingAttempt(item: DownloadItemEntity): Boolean {
+        val callerContext = currentCoroutineContext()
         val file = getWritableVideoFile(item.fileName)
         file.parentFile?.mkdirs()
 
@@ -935,15 +949,22 @@ class NetraDownloadHelper(
 
         val freshCookies = getMergedCookies(item.url, item.referer.orEmpty()).takeIf { !it.isNullOrBlank() }
             ?: item.cookies
+        val resumeFromBytes = if (item.downloadedBytes > 0L && file.exists() && file.length() > 0L) {
+            file.length()
+        } else {
+            0L
+        }
 
         for (profile in orderedProfiles) {
-            if (!scope.isActive) return false
+            if (!callerContext.isActive || !scope.isActive) return false
             try {
-                val rangeHeader = when (profile) {
-                    HeaderProfile.PAGE_REFERER_WITH_RANGE,
-                    HeaderProfile.VIDEO_ORIGIN_REFERER_WITH_RANGE,
-                    HeaderProfile.NO_REFERER_WITH_RANGE -> "bytes=0-"
-                    else -> null
+                val isRangeProfile = profile == HeaderProfile.PAGE_REFERER_WITH_RANGE ||
+                    profile == HeaderProfile.VIDEO_ORIGIN_REFERER_WITH_RANGE ||
+                    profile == HeaderProfile.NO_REFERER_WITH_RANGE
+                val rangeHeader = if (isRangeProfile) {
+                    if (resumeFromBytes > 0L) "bytes=$resumeFromBytes-" else "bytes=0-"
+                } else {
+                    null
                 }
 
                 var downloadedTotalBytes = item.totalBytes
@@ -955,120 +976,141 @@ class NetraDownloadHelper(
                     userAgent = item.userAgent,
                     cookies = freshCookies,
                     profile = profile,
-                    rangeHeaderValue = rangeHeader
+                    rangeHeaderValue = rangeHeader,
+                    downloadId = item.id
                 ) { conn, finalUrl ->
-                        val code = conn.responseCode
-                        if (code !in 200..299 && code != 206) {
-                            return@executeHttpRequestWithRedirects false
-                        }
-                        val responseMime = conn.contentType?.substringBefore(';')?.trim()
-                        if (responseMime != null && responseMime.equals("text/html", ignoreCase = true)) {
-                            return@executeHttpRequestWithRedirects false
-                        }
-                        if (BrowserUrlUtils.isProtectedOrStreamingUrl(finalUrl, responseMime)) {
-                            return@executeHttpRequestWithRedirects false
-                        }
-
-                        val totalFromHeaders = extractTotalBytesFromConnection(
-                            conn = conn,
-                            code = code,
-                            wasSmallRangeProbe = false
-                        )
-                        val contentLen = conn.contentLengthLong
-                        val totalBytes = when {
-                            totalFromHeaders > 0L -> totalFromHeaders
-                            contentLen > 0L -> contentLen
-                            else -> item.totalBytes
-                        }
-                        downloadedTotalBytes = totalBytes
-
-                        scope.launch(Dispatchers.IO) {
-                            repository.updateDownload(
-                                item.copy(
-                                    systemDownloadId = -1L,
-                                    filePath = file.absolutePath,
-                                    status = DownloadStatus.RUNNING.name,
-                                    downloadedBytes = 0L,
-                                    totalBytes = totalBytes,
-                                    errorReason = null
-                                )
-                            )
-                        }
-
-                        val raf = RandomAccessFile(file, "rw")
-                        raf.setLength(0)
-                        raf.seek(0)
-
-                        var currentBytes = 0L
-                        val buffer = ByteArray(64 * 1024)
-                        var lastUpdateMs = 0L
-
-                        conn.inputStream.use { input ->
-                            raf.use { output ->
-                                while (scope.isActive) {
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    output.write(buffer, 0, read)
-                                    currentBytes += read
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastUpdateMs > 240L) {
-                                        lastUpdateMs = now
-                                        val snapBytes = currentBytes
-                                        scope.launch(Dispatchers.IO) {
-                                            repository.updateDownload(
-                                                item.copy(
-                                                    systemDownloadId = -1L,
-                                                    filePath = file.absolutePath,
-                                                    status = DownloadStatus.RUNNING.name,
-                                                    downloadedBytes = snapBytes,
-                                                    totalBytes = totalBytes,
-                                                    errorReason = null
-                                                )
-                                            )
-                                        }
-                                        val pct = if (totalBytes > 0L) {
-                                            ((currentBytes * 100L) / totalBytes).toInt().coerceIn(1, 99)
-                                        } else {
-                                            50
-                                        }
-                                        postDownloadNotification(item.id.toInt(), item.fileName, pct, false, null)
-                                    }
-                                }
-                            }
-                        }
-
-                        streamedBytes = currentBytes
-                        scope.isActive && currentBytes > 0L
+                    val code = conn.responseCode
+                    if (code == 416 && resumeFromBytes > 0L && item.totalBytes > 0L && resumeFromBytes >= item.totalBytes) {
+                        downloadedTotalBytes = item.totalBytes
+                        streamedBytes = resumeFromBytes
+                        return@executeHttpRequestWithRedirects true
+                    }
+                    if (code !in 200..299 && code != 206) {
+                        return@executeHttpRequestWithRedirects false
+                    }
+                    val responseMime = conn.contentType?.substringBefore(';')?.trim()
+                    if (responseMime != null && responseMime.equals("text/html", ignoreCase = true)) {
+                        return@executeHttpRequestWithRedirects false
+                    }
+                    if (BrowserUrlUtils.isProtectedOrStreamingUrl(finalUrl, responseMime)) {
+                        return@executeHttpRequestWithRedirects false
                     }
 
-                    if (completed) {
-                        val exportedUri = exportToPublicDownloads(file, item.fileName)
-                        val pubFile = getPublicVideoFile(item.fileName)
-                        val finalPath = when {
-                            pubFile.exists() && pubFile.length() > 0L -> pubFile.absolutePath
-                            exportedUri != null -> exportedUri.toString()
-                            else -> file.absolutePath
-                        }
+                    val contentRange = conn.getHeaderField("Content-Range")
+                    val isResumedResponse = code == 206 &&
+                        resumeFromBytes > 0L &&
+                        contentRange != null &&
+                        contentRange.trim().startsWith("bytes $resumeFromBytes-", ignoreCase = true)
+
+                    val totalFromHeaders = extractTotalBytesFromConnection(
+                        conn = conn,
+                        code = code,
+                        wasSmallRangeProbe = false
+                    )
+                    val contentLen = conn.contentLengthLong
+                    val totalBytes = when {
+                        totalFromHeaders > 0L -> totalFromHeaders
+                        isResumedResponse && contentLen > 0L -> resumeFromBytes + contentLen
+                        contentLen > 0L -> contentLen
+                        else -> item.totalBytes
+                    }
+                    downloadedTotalBytes = totalBytes
+
+                    val startOffset = if (isResumedResponse) resumeFromBytes else 0L
+                    if (callerContext.isActive) {
                         repository.updateDownload(
                             item.copy(
                                 systemDownloadId = -1L,
-                                filePath = finalPath,
-                                status = DownloadStatus.COMPLETED.name,
-                                downloadedBytes = streamedBytes,
-                                totalBytes = if (downloadedTotalBytes > 0L) downloadedTotalBytes else streamedBytes,
+                                filePath = file.absolutePath,
+                                status = DownloadStatus.RUNNING.name,
+                                downloadedBytes = startOffset,
+                                totalBytes = totalBytes,
                                 errorReason = null
                             )
                         )
-                        postDownloadNotification(item.id.toInt(), item.fileName, 100, true, null)
-                        return true
                     }
-                } catch (_: Exception) {
+
+                    val raf = RandomAccessFile(file, "rw")
+                    if (isResumedResponse) {
+                        raf.seek(startOffset)
+                    } else {
+                        raf.setLength(0)
+                        raf.seek(0)
+                    }
+
+                    var currentBytes = startOffset
+                    val buffer = ByteArray(64 * 1024)
+                    var lastUpdateMs = 0L
+
+                    conn.inputStream.use { input ->
+                        raf.use { output ->
+                            while (callerContext.isActive && scope.isActive) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                currentBytes += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastUpdateMs > 240L && callerContext.isActive) {
+                                    lastUpdateMs = now
+                                    repository.updateDownload(
+                                        item.copy(
+                                            systemDownloadId = -1L,
+                                            filePath = file.absolutePath,
+                                            status = DownloadStatus.RUNNING.name,
+                                            downloadedBytes = currentBytes,
+                                            totalBytes = totalBytes,
+                                            errorReason = null
+                                        )
+                                    )
+                                    val pct = if (totalBytes > 0L) {
+                                        ((currentBytes * 100L) / totalBytes).toInt().coerceIn(1, 99)
+                                    } else {
+                                        50
+                                    }
+                                    postDownloadNotification(item.id.toInt(), item.fileName, pct, false, null)
+                                }
+                            }
+                        }
+                    }
+
+                    streamedBytes = currentBytes
+                    callerContext.isActive && scope.isActive && currentBytes > 0L
                 }
+
+                if (!callerContext.isActive || !scope.isActive) {
+                    return false
+                }
+                if (completed) {
+                    val exportedUri = exportToPublicDownloads(file, item.fileName)
+                    val pubFile = getPublicVideoFile(item.fileName)
+                    val finalPath = when {
+                        pubFile.exists() && pubFile.length() > 0L -> pubFile.absolutePath
+                        exportedUri != null -> exportedUri.toString()
+                        else -> file.absolutePath
+                    }
+                    repository.updateDownload(
+                        item.copy(
+                            systemDownloadId = -1L,
+                            filePath = finalPath,
+                            status = DownloadStatus.COMPLETED.name,
+                            downloadedBytes = streamedBytes,
+                            totalBytes = if (downloadedTotalBytes > 0L) downloadedTotalBytes else streamedBytes,
+                            errorReason = null
+                        )
+                    )
+                    postDownloadNotification(item.id.toInt(), item.fileName, 100, true, null)
+                    return true
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
             }
-            return false
         }
+        return false
+    }
 
     private suspend fun runWebViewStreamBridgeAttempt(item: DownloadItemEntity): Boolean {
+        val callerContext = currentCoroutineContext()
         val trigger = webViewStreamTrigger ?: return false
         val file = getWritableVideoFile(item.fileName)
         file.parentFile?.mkdirs()
@@ -1081,13 +1123,15 @@ class NetraDownloadHelper(
             return false
         }
 
-        webViewStreamFiles[item.id] = fos
-        webViewStreamItems[item.id] = item.copy(
-            systemDownloadId = -1L,
-            filePath = file.absolutePath
+        val session = WebViewStreamSession(
+            fos = fos,
+            item = item.copy(
+                systemDownloadId = -1L,
+                filePath = file.absolutePath
+            ),
+            completion = deferred
         )
-        webViewStreamLastUpdate[item.id] = System.currentTimeMillis()
-        webViewStreamCompletion[item.id] = deferred
+        webViewStreamSessions[item.id] = session
 
         val launched = withContext(Dispatchers.Main) {
             try {
@@ -1102,62 +1146,76 @@ class NetraDownloadHelper(
             return false
         }
 
-        while (scope.isActive && !deferred.isCompleted) {
-            val done = withTimeoutOrNull(2000L) { deferred.await() }
-            if (done != null) return done
-            val lastAct = webViewStreamLastUpdate[item.id] ?: 0L
-            if (System.currentTimeMillis() - lastAct > 15000L) {
-                cleanupWebViewStream(item.id)
-                return false
+        try {
+            while (callerContext.isActive && scope.isActive && !deferred.isCompleted) {
+                val done = withTimeoutOrNull(2000L) { deferred.await() }
+                if (done != null) return done
+                if (System.currentTimeMillis() - session.lastUpdateMs > 15000L) {
+                    cleanupWebViewStream(item.id)
+                    return false
+                }
             }
+        } catch (ce: CancellationException) {
+            cleanupWebViewStream(item.id)
+            throw ce
         }
 
+        if (!callerContext.isActive || !scope.isActive) {
+            cleanupWebViewStream(item.id)
+            return false
+        }
         return if (deferred.isCompleted) deferred.await() else false
     }
 
     private fun cleanupWebViewStream(downloadId: Long) {
-        val fos = webViewStreamFiles.remove(downloadId)
-        val item = webViewStreamItems.remove(downloadId)
-        webViewStreamLastUpdate.remove(downloadId)
-        webViewStreamCompletion.remove(downloadId)?.complete(false)
-        try {
-            fos?.close()
-        } catch (_: Exception) {
-        }
-        if (item != null) {
-            val f = File(item.filePath)
-            if (f.exists() && f.length() == 0L) {
-                f.delete()
+        val session = webViewStreamSessions.remove(downloadId) ?: return
+        synchronized(session.lock) {
+            session.closed = true
+            try {
+                session.fos.close()
+            } catch (_: Exception) {
             }
+        }
+        session.completion.complete(false)
+        val f = File(session.item.filePath)
+        if (f.exists() && f.length() == 0L) {
+            f.delete()
         }
     }
 
     fun onWebViewDownloadChunk(downloadId: Long, base64Chunk: String, loadedBytes: Long, totalBytes: Long) {
-        val fos = webViewStreamFiles[downloadId] ?: return
-        val item = webViewStreamItems[downloadId] ?: return
+        val session = webViewStreamSessions[downloadId] ?: return
         try {
             val decoded = Base64.decode(base64Chunk, Base64.DEFAULT)
-            fos.write(decoded)
-            val now = System.currentTimeMillis()
-            val lastUpd = webViewStreamLastUpdate[downloadId] ?: 0L
-            webViewStreamLastUpdate[downloadId] = now
-            if (now - lastUpd > 240L) {
-                val effectiveTotal = if (totalBytes > 0L) totalBytes else item.totalBytes
+            var shouldEmitProgress = false
+            synchronized(session.lock) {
+                if (session.closed) return
+                session.fos.write(decoded)
+                val now = System.currentTimeMillis()
+                if (now - session.lastUpdateMs > 240L) {
+                    session.lastUpdateMs = now
+                    shouldEmitProgress = true
+                }
+            }
+            if (shouldEmitProgress) {
+                val effectiveTotal = if (totalBytes > 0L) totalBytes else session.item.totalBytes
                 scope.launch(Dispatchers.IO) {
+                    if (session.closed || webViewStreamSessions[downloadId] !== session) return@launch
                     repository.updateDownload(
-                        item.copy(
+                        session.item.copy(
                             status = DownloadStatus.RUNNING.name,
                             downloadedBytes = loadedBytes,
                             totalBytes = effectiveTotal,
                             errorReason = null
                         )
                     )
+                    if (session.closed || webViewStreamSessions[downloadId] !== session) return@launch
                     val pct = if (effectiveTotal > 0L) {
                         ((loadedBytes * 100L) / effectiveTotal).toInt().coerceIn(1, 99)
                     } else {
                         50
                     }
-                    postDownloadNotification(item.id.toInt(), item.fileName, pct, false, null)
+                    postDownloadNotification(session.item.id.toInt(), session.item.fileName, pct, false, null)
                 }
             }
         } catch (_: Exception) {
@@ -1165,33 +1223,28 @@ class NetraDownloadHelper(
     }
 
     fun onWebViewDownloadFinished(downloadId: Long, totalLoadedBytes: Long) {
-        val fos = webViewStreamFiles.remove(downloadId)
-        val item = webViewStreamItems.remove(downloadId)
-        webViewStreamLastUpdate.remove(downloadId)
-        val deferred = webViewStreamCompletion.remove(downloadId)
-
+        val session = webViewStreamSessions.remove(downloadId) ?: return
         scope.launch(Dispatchers.IO) {
-            try {
-                fos?.flush()
-                fos?.close()
-            } catch (_: Exception) {
+            synchronized(session.lock) {
+                session.closed = true
+                try {
+                    session.fos.flush()
+                    session.fos.close()
+                } catch (_: Exception) {
+                }
             }
-            if (item == null) {
-                deferred?.complete(false)
-                return@launch
-            }
-            val file = File(item.filePath)
+            val file = File(session.item.filePath)
             val finalSize = if (file.exists() && file.length() > 0L) file.length() else totalLoadedBytes
             if (finalSize > 0L) {
-                val exportedUri = exportToPublicDownloads(file, item.fileName)
-                val pubFile = getPublicVideoFile(item.fileName)
+                val exportedUri = exportToPublicDownloads(file, session.item.fileName)
+                val pubFile = getPublicVideoFile(session.item.fileName)
                 val finalPath = when {
                     pubFile.exists() && pubFile.length() > 0L -> pubFile.absolutePath
                     exportedUri != null -> exportedUri.toString()
                     else -> file.absolutePath
                 }
                 repository.updateDownload(
-                    item.copy(
+                    session.item.copy(
                         filePath = finalPath,
                         status = DownloadStatus.COMPLETED.name,
                         downloadedBytes = finalSize,
@@ -1199,11 +1252,11 @@ class NetraDownloadHelper(
                         errorReason = null
                     )
                 )
-                postDownloadNotification(item.id.toInt(), item.fileName, 100, true, null)
-                deferred?.complete(true)
+                postDownloadNotification(session.item.id.toInt(), session.item.fileName, 100, true, null)
+                session.completion.complete(true)
             } else {
                 if (file.exists()) file.delete()
-                deferred?.complete(false)
+                session.completion.complete(false)
             }
         }
     }
@@ -1215,7 +1268,17 @@ class NetraDownloadHelper(
     fun deleteDownload(item: DownloadItemEntity) {
         scope.launch(Dispatchers.IO) {
             activeDownloadJobs.remove(item.id)?.cancel()
+            activeHttpConnections.remove(item.id)?.let { conn ->
+                try {
+                    conn.disconnect()
+                } catch (_: Exception) {
+                }
+            }
             cleanupWebViewStream(item.id)
+            try {
+                notificationManager.cancel(9000 + item.id.toInt())
+            } catch (_: Exception) {
+            }
             if (item.systemDownloadId > 0L) {
                 try {
                     val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -1237,6 +1300,44 @@ class NetraDownloadHelper(
             } catch (_: Exception) {
             }
             repository.deleteDownloadById(item.id)
+        }
+    }
+
+    fun openDownloadsFolder(): Result<Unit> {
+        return try {
+            val folderIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val docUri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents",
+                    "primary:${Environment.DIRECTORY_DOWNLOADS}/$SUBFOLDER_VIDEOS"
+                )
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                null
+            }
+            if (folderIntent != null && folderIntent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(folderIntent)
+                Result.success(Unit)
+            } else {
+                val downloadsUiIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(downloadsUiIntent)
+                Result.success(Unit)
+            }
+        } catch (e: Exception) {
+            try {
+                context.startActivity(
+                    Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                Result.success(Unit)
+            } catch (fallbackErr: Exception) {
+                Result.failure(fallbackErr)
+            }
         }
     }
 
